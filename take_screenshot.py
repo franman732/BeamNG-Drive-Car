@@ -8,7 +8,7 @@ THRESHOLD = 175
 TOPLEFTRECT = (.4160, .5257)
 BOTTOMRIGHTRECT = (.5890, .9167)
 WINDOWSBAR = 40
-SIZEFILTERY = .5208
+SIZEFILTERY = .4514
 
 LowerY = .7396
 leftUpperX = .4137
@@ -93,6 +93,7 @@ while True:
 
     yThreshold = math.floor(height * SIZEFILTERY)
     lower = finalFiltered[yThreshold:, :].copy()
+    lower = cv2.medianBlur(lower, 7)
 
     num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
         lower,
@@ -113,16 +114,17 @@ while True:
 
     #cv2.imshow("testFinalFiltered: ", result)
 
-
+    
 
     lower = finalResult[yThreshold:, :].copy()
+    lower = cv2.medianBlur(lower, 7)
 
     num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
         lower,
         connectivity=8
     )
 
-    min_size = 80
+    min_size = 90
 
     test = np.zeros_like(lower)
     for i in range(1, num_labels):  # Skip background (label 0)
@@ -133,6 +135,13 @@ while True:
 
     resultTwo = finalResult.copy()
     resultTwo[yThreshold:, :] = test
+
+
+    """cv2.imshow("RESULT: ", resultTwo)
+    cv2.imshow("FINALFILTERED: ", finalResult)
+    cv2.waitKey(0)
+    cv2.destroyAllWindows()"""
+
 
     #cv2.imshow("test: ", result)
 
