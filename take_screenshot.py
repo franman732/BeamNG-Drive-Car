@@ -80,17 +80,17 @@ def filter_gray(gray, streetMask):
 
 def filter_HSV(HSV, streetMask):
     s = HSV[:, :, 1]
-    v = HSV[:, :, 1]
+    v = HSV[:, :, 2]
     
     filteredHSV = (s < 70) & (v > 150)
     filteredHSV = (filteredHSV * 255).astype(np.uint8)
 
-    final_HSV = cv2.bitwise_and(streetMask, filteredHSV)
+    final_HSV = cv2.bitwise_and(filteredHSV, streetMask)
 
     return final_HSV
 
 def calc_Vsum(HSV, streetMask):
-    v = HSV[:, :, 1]
+    v = HSV[:, :, 2]
     v = cv2.bitwise_and(v, streetMask)
 
     return v.astype(np.uint64).sum()
@@ -143,32 +143,33 @@ def post_process_HSV(final_HSV):
 
 
 def capture_image():
-    counter = 0
+    originalImage = take_screenshot()
 
-    while True:
-        time.sleep(1.5)
-        
-        originalImage = take_screenshot()
-        gray, HSV = preprocess_image(originalImage)
+    finalImage = np.zeros_like(originalImage)
 
-        finalMask = create_masks(HSV)
+    gray, HSV = preprocess_image(originalImage)
 
+    finalMask = create_masks(HSV)
+
+    vSum = calc_Vsum(HSV, finalMask)
+
+    if vSum >= 180000000:
         filteredGray = filter_gray(gray, finalMask)
+        finalImage = post_process_gray(filteredGray)
+    else:
         filteredHSV = filter_HSV(HSV, finalMask)
+        finalImage = post_process_HSV(filteredHSV)
 
-        finalGray = post_process_gray(filteredGray)
-        finalHSV = post_process_HSV(filteredHSV)
+    return finalImage
 
-        vSum = calc_Vsum(HSV, finalMask)
+        
+        #success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_FINAL/" + str(counter) + ".png", finalImage)
+        #success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_FINALGRAY/" + str(counter) + ".png", finalGray)
+        #success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_FINALHSV/" + str(counter) + ".png", finalHSV)
 
-        success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_FINALGRAY/" + str(counter) + ".png", finalGray)
-        success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_FINALHSV/" + str(counter) + ".png", finalHSV)
+        #print("VSUM: ", vSum, " COUNTER: ", counter)
 
-        print("VSUM: ", vSum)
-
-        counter += 1
-
-capture_image()
+        #counter += 1
 
 
     
