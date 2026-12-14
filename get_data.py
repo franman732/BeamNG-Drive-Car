@@ -1,6 +1,7 @@
 import socket
 import struct
 import numpy as np
+import time
 
 class BeamNGData:
     def __init__(self):
@@ -23,6 +24,8 @@ class BeamNGData:
         self.currentCameraPacket = None
         self.currentCarPacket = None
 
+        time.sleep(.1)
+
     def getData(self):
         packet = None
         while True:
@@ -32,21 +35,17 @@ class BeamNGData:
             except BlockingIOError:
                 break
 
-            print("TRY")
-
             if len(packet) == self.CAR_PACKET_SIZE:
                 unpacked = struct.unpack(self.CAR_STRUCT_FORMAT, packet)
                 header = unpacked[0].decode("ascii", errors="ignore")
                 if header == "BNG1":
                     self.currentCarPacket = unpacked
-                    print("CAR UNPACKED")
 
             elif len(packet) == self.CAMERA_PACKET_SIZE:
                 unpacked = struct.unpack(self.CAMERA_STRUCT_FORMAT, packet)
                 header = unpacked[0].decode("ascii", errors="ignore")
                 if header == "BNG1":
                     self.currentCameraPacket = unpacked
-                    print("CAMERA UNPACKED")
 
         if self.currentCarPacket is not None:
             # Map the remaining 21 floats to variables
