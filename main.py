@@ -15,11 +15,13 @@ DESIREDRESOLUTION = 20 # in pixels / meter
 def main():
     time.sleep(1.5)
     
-    data = BeamNGData()
-    h = Matrixes(DESIREDRESOLUTION, DESIREDWIDTH, DESIREDHEIGHT, -0.22, 0)
+    #data = BeamNGData()
+    #h = Matrixes(DESIREDRESOLUTION, DESIREDWIDTH, DESIREDHEIGHT, -0.22, 0)
+
+    counter = 0
 
     while True:
-        data.getData()
+        #data.getData()
 
         #pprint(vars(data))
         time.sleep(0.5)
@@ -39,10 +41,15 @@ def main():
 
         new = inverse_perspective_warp(image, width, height)
 
-        cv2.imshow("ORIGINAL ", image)
+        success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_WARPED/" + str(counter) + ".png", new)
+        success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_GRAY/" + str(counter) + ".png", image)
+        print("SAVED")
+        counter += 1
+
+        """cv2.imshow("ORIGINAL ", image)
         cv2.imshow("NEW: ", new)
         cv2.waitKey(0)
-        cv2.destroyAllWindows()
+        cv2.destroyAllWindows()"""
         
         """homo = h.create_homo_matrix(data, width, height)
 

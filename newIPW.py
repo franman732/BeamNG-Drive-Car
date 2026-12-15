@@ -3,24 +3,24 @@ import cv2
 
 IMAGE_START_CORNERS = np.array([ # actual pixel values are found by multiplying by width and height to corresponding terms.
                         (0, 1),
-                        (.30685, .3667),
-                        (.69705, .3667),
+                        (.4760, .3667),
+                        (.5290, .3667),
                         (1, 1)
                         ], dtype=np.float32)
+
+targetWidth = 500
+targetHeight = 800
 
 GRID_OUTPUT_CORNERS = np.array([
-                        (0, 1),
-                        (0, .3667),
-                        (1, .3667),
-                        (1, 1)
-                        ], dtype=np.float32)
+    (100, targetHeight),  # Bottom-Left (padded 100px inward so you see outer lanes too)
+    (100, 0),             # Top-Left
+    (400, 0),             # Top-Right
+    (400, targetHeight)   # Bottom-Right
+], dtype=np.float32)
 
 def inverse_perspective_warp(image, imageWidth, imageHeight):
-    targetWidth = imageWidth
-    targetHeight = imageHeight - GRID_OUTPUT_CORNERS[1][1] * imageHeight
-
     src_pts = IMAGE_START_CORNERS * np.array([imageWidth, imageHeight], dtype=np.float32)
-    dst_pts = GRID_OUTPUT_CORNERS * np.array([targetWidth, targetHeight], dtype=np.float32)
+    dst_pts = GRID_OUTPUT_CORNERS
 
     projectMatrix = cv2.getPerspectiveTransform(src_pts, dst_pts)
 

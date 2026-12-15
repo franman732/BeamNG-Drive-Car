@@ -154,9 +154,11 @@ def capture_image():
     vSum = calc_Vsum(HSV, finalMask)
 
     if vSum >= 180000000:
+        print("GRAY")
         filteredGray = filter_gray(gray, finalMask)
         finalImage = post_process_gray(filteredGray)
     else:
+        print("HSV")
         filteredHSV = filter_HSV(HSV, finalMask)
         finalImage = post_process_HSV(filteredHSV)
 
