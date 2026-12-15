@@ -2,6 +2,7 @@ from take_screenshot import capture_image
 from get_data import BeamNGData
 from create_homo_matrix import Matrixes
 from pprint import pprint
+from newIPW import inverse_perspective_warp
 
 import numpy as np
 import cv2
@@ -23,20 +24,27 @@ def main():
         #pprint(vars(data))
         time.sleep(0.5)
         
-        if (data.carPos is None or
+        """if (data.carPos is None or
             data.camWorldPos is None or
             data.Q is None or
             data.G is None
         ):
             time.sleep(0.01)
             print("SKIPPING")
-            continue
+            continue"""
         
         image = capture_image()
 
         height, width = image.shape[:2]
+
+        new = inverse_perspective_warp(image, width, height)
+
+        cv2.imshow("ORIGINAL ", image)
+        cv2.imshow("NEW: ", new)
+        cv2.waitKey(0)
+        cv2.destroyAllWindows()
         
-        homo = h.create_homo_matrix(data, width, height)
+        """homo = h.create_homo_matrix(data, width, height)
 
         bev = cv2.warpPerspective(
             image,
@@ -66,7 +74,7 @@ def main():
 
         cv2.imshow("Original", image)
         cv2.imshow("Bird's Eye View", bev)
-        cv2.waitKey(0)
+        cv2.waitKey(0)"""
 
 
         time.sleep(1.5)
