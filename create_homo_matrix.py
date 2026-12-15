@@ -1,6 +1,6 @@
 import numpy as np
 
-class homologousMatrix:
+class Matrixes:
     def __init__(self, resolution, desiredWidth, desiredHeight,
                 cameraPitch=0, groundZ=0):
         self.homoMatrix = None
@@ -14,6 +14,7 @@ class homologousMatrix:
         self.desiredHeight = desiredHeight
 
         self.bMatrix = self.create_b_matrix()
+        self.mountRotation = self.create_mount_rotation()
 
     def create_k_matrix(self, width, height):
         fovy = np.deg2rad(self.FOVY)
@@ -28,24 +29,38 @@ class homologousMatrix:
                         [0, Fy, Cy],
                         [0, 0, 1]], dtype=np.float64)
 
+    def create_mount_rotation(self):
+        theta = np.deg2rad(self.cameraPitch)
+
+        forward = np.array([
+            0,
+            -np.cos(theta),
+            -np.sin(theta)
+        ])
+
+        right = np.array([
+            -1, 0, 0
+        ])
+
+        down = np.cross(forward, right)
+
+        M = np.vstack((
+            right,
+            down,
+            forward
+        ))
+
+        return M
+
     def create_r_matrix(self, beamngData):
-        roll = -beamngData.carRot[0] # Negating, and flipping x and y matrixes so that I can match Beamng's weird coordinate system that is not the traditional right handed coordinate system.
-        pitch = beamngData.carRot[1]
-        yaw = beamngData.carRot[2]
-        
-        r_x = np.array([[1, 0, 0],
-                        [0, np.cos(roll), -np.sin(roll)],
-                        [0, np.sin(roll), np.cos(roll)]])
+        M = self.mountRotation
 
-        r_y = np.array([[np.cos(pitch), 0, np.sin(pitch)],
-                        [0, 1, 0],
-                        [-np.sin(pitch), 0, np.cos(pitch)]])
+        Q = beamngData.Q
+        G = beamngData.G
 
-        r_z = np.array([[np.cos(yaw), -np.sin(yaw), 0],
-                        [np.sin(yaw), np.cos(yaw), 0],
-                        [0, 0, 1]])
+        R = M @ Q.T @ G
 
-        return r_z @ r_y @ r_x
+        return R
 
     def create_b_matrix(self):
         b = np.array([[-self.desiredRes, 0 , self.desiredWidth / 2],
@@ -55,16 +70,44 @@ class homologousMatrix:
         return b
 
     def create_t_vector(self, beamngData, R):
-        c = beamngData.camPos.copy()
-        c[2] -= self.groundZ
+        G = beamngData.G
+
+        groundOrigin = np.array([
+            beamngData.carPos[0],
+            beamngData.carPos[1],
+            self.groundZ
+        ])
         
-        return -(R @ c)
+        C = G.T @ (
+            beamngData.camWorldPos - groundOrigin
+        )
+
+        if C[2] <= 0:
+            raise ValueError(
+                "Camera must be above road plane!"
+            )
+
+        return -(R @ C)
 
     def create_homo_matrix(self, beamngData, imageWidth, imageHeight):     
-        k = self.create_k_matrix(imageWidth, imageHeight)
+        K = self.create_k_matrix(imageWidth, imageHeight)
         R = self.create_r_matrix(beamngData)
         t = self.create_t_vector(beamngData, R)
 
-        innerRotationMatrix = np.column_stack((R[:, 0], R[:, 1], t))
+        A = np.column_stack((
+            R[:, 0],
+            R[:, 1],
+            t
+        ))
 
-        return self.bMatrix @ np.linalg.inv(k @ innerRotationMatrix)
+        groundToImage = K @ A
+
+        imageToGround = np.linalg.inv(
+            groundToImage
+        )
+
+        self.homoMatrix = (
+            self.bMatrix @ imageToGround
+        )
+
+        return self.homoMatrix 
