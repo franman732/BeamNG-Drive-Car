@@ -2,7 +2,8 @@ from take_screenshot import capture_image
 from get_data import BeamNGData
 from create_homo_matrix import Matrixes
 from pprint import pprint
-from newIPW import create_occupancy_grid
+from newIPW import create_occupancy_grid, create_distance_grid
+from locate_end_point import find_end_point
 
 import numpy as np
 import cv2
@@ -11,6 +12,8 @@ import time
 DESIREDWIDTH = 1280
 DESIREDHEIGHT = 960
 DESIREDRESOLUTION = 20 # in pixels / meter
+
+START_POINT = (255, 772) # x, y determined using the center of the car on the bev image
 
 def main():
     time.sleep(1.5)
@@ -39,12 +42,25 @@ def main():
 
         height, width = image.shape[:2]
 
-        new = create_occupancy_grid(image, width, height)
+        dilated = create_occupancy_grid(image, width, height)
+        distanceScored = create_distance_grid(dilated)
 
-        success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_WARPED/" + str(counter) + ".png", new)
+        endPoint = find_end_point(dilated)
+        
+        converted = cv2.cvtColor(dilated, cv2.COLOR_GRAY2BGR)
+        converted[endPoint[1], endPoint[0]] = (0, 0, 255)
+
+        print(endPoint)
+
+        cv2.imshow("TEST: ", converted)
+        cv2.waitKey(0)
+
+
+
+        """success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_WARPED/" + str(counter) + ".png", new)
         success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_GRAY/" + str(counter) + ".png", image)
         print("SAVED")
-        counter += 1
+        counter += 1"""
 
         time.sleep(1.5)
 
