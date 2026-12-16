@@ -4,7 +4,7 @@ import cv2
 IMAGE_START_CORNERS = np.array([ # actual pixel values are found by multiplying by width and height to corresponding terms.
                         (0, 1),
                         (.4760, .3667),
-                        (.5290, .3667),
+                        (.5240, .3667),
                         (1, 1)
                         ], dtype=np.float32)
 
@@ -18,6 +18,10 @@ GRID_OUTPUT_CORNERS = np.array([
     (400, targetHeight)   # Bottom-Right
 ], dtype=np.float32)
 
+dilationKernel = np.ones((193, 193), np.uint8)
+morphologyKernel = np.ones((65, 65), np.uint8)
+distanceKernel = 5
+
 def inverse_perspective_warp(image, imageWidth, imageHeight):
     src_pts = IMAGE_START_CORNERS * np.array([imageWidth, imageHeight], dtype=np.float32)
     dst_pts = GRID_OUTPUT_CORNERS
@@ -26,12 +30,17 @@ def inverse_perspective_warp(image, imageWidth, imageHeight):
 
     warped = cv2.warpPerspective(image, projectMatrix, (int(targetWidth), int(targetHeight)), flags=cv2.INTER_NEAREST)
 
-
     return warped
 
-    """cv2.imshow("Bird's-Eye View", warped)
-    cv2.waitKey(0)
-    cv2.destroyAllWindows()
+def create_occupancy_grid(image, imageWidth, imageHeight):
+    bev = inverse_perspective_warp(image, imageWidth, imageHeight)
 
-    raw_visibility = np.full((targetHeight, targetWidth), 255, dtype=np.uint8)
-    bev_visibility = cv2.warpPerspective(raw_visibility, projectMatrix, (targetWidth, targetHeight), flags=cv2.INTER_NEAREST)"""
+    morphed = cv2.morphologyEx(bev, cv2.MORPH_CLOSE, morphologyKernel)
+    dilated = cv2.dilate(morphed, dilationKernel)
+
+    return dilated
+
+def create_distance_grid(dilated):
+    dist = cv2.distanceTransform(dilated, cv2.DIST_L2, distanceKernel)
+
+    return dist
