@@ -40,7 +40,16 @@ def create_occupancy_grid(image, imageWidth, imageHeight):
 
     return dilated
 
-def create_distance_grid(dilated):
-    dist = cv2.distanceTransform(dilated, cv2.DIST_L2, distanceKernel)
+def clear_point(image, point, radius): # This is simply to clear a small area around a point if it is occupied. Mainly for start and end squares.
+    center = (int(point[0]), int(point[1]))
+    cv2.circle(image, center, int(radius), 0, -1)
 
-    return dist
+def create_distance_grid(dilated):
+    d_max = 25
+    weight = 3.5
+    
+    dist = cv2.distanceTransform(cv2.bitwise_not(dilated), cv2.DIST_L2, distanceKernel)
+
+    penalty_grid = weight * np.clip(1.0 - (dist / d_max), 0, 1)
+
+    return penalty_grid

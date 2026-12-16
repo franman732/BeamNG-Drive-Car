@@ -49,10 +49,12 @@ def main():
         
         converted = cv2.cvtColor(dilated, cv2.COLOR_GRAY2BGR)
         converted[endPoint[1], endPoint[0]] = (0, 0, 255)
+        converted[START_POINT[1], START_POINT[0]] = (0, 0, 255)
 
         print(endPoint)
 
         cv2.imshow("TEST: ", converted)
+        cv2.imshow("PREVIOUS: ", image)
         cv2.waitKey(0)
 
 
