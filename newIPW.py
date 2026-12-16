@@ -18,7 +18,7 @@ GRID_OUTPUT_CORNERS = np.array([
     (400, targetHeight)   # Bottom-Right
 ], dtype=np.float32)
 
-dilationKernel = np.ones((193, 193), np.uint8)
+dilationKernel = np.ones((185, 185), np.uint8)
 morphologyKernel = np.ones((65, 65), np.uint8)
 distanceKernel = 5
 
