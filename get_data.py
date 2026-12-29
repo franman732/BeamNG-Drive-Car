@@ -1,14 +1,36 @@
+from dataclasses import dataclass
 import socket
 import struct
-import numpy as np
+import threading
 import time
+import numpy as np
 
 from create_homo_matrix import Matrixes
 
+
+def _readonly_copy(arr: np.ndarray) -> np.ndarray:
+    out = arr.copy()
+    out.setflags(write=False)
+    return out
+
+
+@dataclass(frozen=True)
+class cameraData:
+    camPos: np.ndarray
+    camWorldPos: np.ndarray
+    camRot: np.ndarray
+    measuredUp: np.ndarray
+
+@dataclass(frozen=True)
+class carData:
+    carPos: np.ndarray
+    carRot: np.ndarray
+    calculatedUp: np.ndarray | None
+
 class BeamNGData:
-    def __init__(self):
-        self.HOST = "127.0.0.1"
-        self.PORT = 4444
+    def __init__(self, host: str = "127.0.0.1", port: int = 4444, auto_start: bool = True):
+        self.HOST = host
+        self.PORT = port
 
         self.CAR_STRUCT_FORMAT = "<4s21f"
         self.CAMERA_STRUCT_FORMAT = "<4s6f"
@@ -17,10 +39,10 @@ class BeamNGData:
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind((self.HOST, self.PORT))
-        self.sock.setblocking(False)
+        self.sock.settimeout(0.2)
 
-        
         self.camPos = None
+        self.camWorldPos = None
         self.camRot = None
         self.carRot = None
         self.carPos = None
@@ -32,13 +54,22 @@ class BeamNGData:
         self.currentCameraPacket = None
         self.currentCarPacket = None
 
-        self.Q = None # Vehicle to World
-        self.G = None # Ground to World
+        self.Q = None  # Vehicle to World
+        self.G = None  # Ground to World
 
-        time.sleep(.1)
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._camera_snapshot: cameraData | None = None
+        self._car_snapshot: carData | None = None
+
+        time.sleep(0.1)
+
+        if auto_start:
+            self.start()
 
     def create_vehicle_to_world(self, carRotation):
-        cr, sr = np.cos(carRotation[0]), np.sin(carRotation[0]) #cosineRoll, sineRoll
+        cr, sr = np.cos(carRotation[0]), np.sin(carRotation[0])  # cosineRoll, sineRoll
         cp, sp = np.cos(carRotation[1]), np.sin(carRotation[1])
         cy, sy = np.cos(carRotation[2]), np.sin(carRotation[2])
 
@@ -67,7 +98,7 @@ class BeamNGData:
 
         gForward[2] = 0
         gForward /= np.linalg.norm(gForward)
-        
+
         gUp = np.array([0, 0, 1])
 
         gLeft = np.cross(gUp, gForward)
@@ -77,48 +108,72 @@ class BeamNGData:
 
         return G
 
-    def getData(self):
-        packet = None
-        while True:
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._listen_loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        self.sock.close()
+
+    def _listen_loop(self) -> None:
+        while not self._stop_event.is_set():
             try:
                 packet, address = self.sock.recvfrom(1024)
-
-            except BlockingIOError:
+            except socket.timeout:
+                continue
+            except OSError:
                 break
 
+            updated = False
             if len(packet) == self.CAR_PACKET_SIZE:
                 unpacked = struct.unpack(self.CAR_STRUCT_FORMAT, packet)
                 header = unpacked[0].decode("ascii", errors="ignore")
                 if header == "BNG1":
-                    self.currentCarPacket = unpacked
+                    with self._lock:
+                        self.currentCarPacket = unpacked
+                        self._update_locked()
+                    updated = True
 
             elif len(packet) == self.CAMERA_PACKET_SIZE:
                 unpacked = struct.unpack(self.CAMERA_STRUCT_FORMAT, packet)
                 header = unpacked[0].decode("ascii", errors="ignore")
                 if header == "BNG1":
-                    self.currentCameraPacket = unpacked
+                    with self._lock:
+                        self.currentCameraPacket = unpacked
+                        self._update_locked()
+                    updated = True
 
-        if self.currentCarPacket is not None:
-            # Map the remaining 21 floats to variables
-            (
-                carX, carY, carZ,
-                velX, velY, velZ,
-                accX, accY, accZ,
-                upX, upY, upZ,
-                roll, pitch, yaw,
-                rollVel, pitchVel, yawVel,
-                rollAcc, pitchAcc, yawAcc
-            ) = self.currentCarPacket[1:]
+            if not updated:
+                continue
 
-        if self.currentCameraPacket is not None:
-            (
-                camX, camY, camZ,
-                camYaw, camPitch, camRoll
-            ) = self.currentCameraPacket[1:]
+    def _update_locked(self) -> None:
+        if (self.currentCarPacket is None) or (self.currentCameraPacket is None):
+            return
+
+        (
+            carX, carY, carZ,
+            velX, velY, velZ,
+            accX, accY, accZ,
+            upX, upY, upZ,
+            roll, pitch, yaw,
+            rollVel, pitchVel, yawVel,
+            rollAcc, pitchAcc, yawAcc
+        ) = self.currentCarPacket[1:]
+
+        (
+            camX, camY, camZ,
+            camYaw, camPitch, camRoll
+        ) = self.currentCameraPacket[1:]
 
         self.carPos = np.array([carX, carY, carZ], dtype=np.float64)
         self.camPos = np.array([camX, camY, camZ], dtype=np.float64)
-        self.camWorldPos = self.camPos
+        self.camWorldPos = self.camPos.copy()
         self.camRot = np.array([camRoll, camPitch, camYaw], dtype=np.float64)
         self.carRot = np.array([roll, pitch, yaw], dtype=np.float64)
         self.measuredUp = np.array([upX, upY, upZ], dtype=np.float64)
@@ -126,15 +181,45 @@ class BeamNGData:
 
         self.formatData()
 
-    def formatData(self):
+        self._camera_snapshot = cameraData(
+            camPos=_readonly_copy(self.camPos),
+            camWorldPos=_readonly_copy(self.camWorldPos),
+            camRot=_readonly_copy(self.camRot),
+            measuredUp=_readonly_copy(self.measuredUp),
+        )
+        self._car_snapshot = carData(
+            carPos=_readonly_copy(self.carPos),
+            carRot=_readonly_copy(self.carRot),
+            measuredUp=_readonly_copy(self.measuredUp),
+            normMeasuredUp=_readonly_copy(self.normMeasuredUp),
+            calculatedUp=_readonly_copy(self.calculatedUp),
+            Q=_readonly_copy(self.Q),
+            G=_readonly_copy(self.G),
+        )
+
+    def formatData(self) -> None:
         if (self.currentCameraPacket is not None) and (self.currentCarPacket is not None):
             Q = self.create_vehicle_to_world(self.carRot)
             G = self.create_ground_to_world(Q)
-            
+
             self.Q = Q
             self.G = G
 
             d = self.camPos - self.carPos
             self.camPos = Q.T @ d
-            
+
             self.calculatedUp = Q[:, 2]
+
+
+# Shared module-level instance and standalone accessor functions
+beamng_data = BeamNGData()
+
+
+def get_camera_data() -> cameraData | None:
+    with beamng_data._lock:
+        return beamng_data._camera_snapshot
+
+
+def get_car_data() -> carData | None:
+    with beamng_data._lock:
+        return beamng_data._car_snapshot
