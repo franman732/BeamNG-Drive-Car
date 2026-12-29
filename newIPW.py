@@ -1,6 +1,7 @@
 import numpy as np
 import cv2
 from dataclasses import dataclass
+from get_data import get_car_data
 
 IMAGE_START_CORNERS = np.array([ # actual pixel values are found by multiplying by width and height to corresponding terms.
                         (0, 1),
@@ -22,6 +23,23 @@ GRID_OUTPUT_CORNERS = np.array([
 dilationKernel = np.ones((185, 185), np.uint8)
 morphologyKernel = np.ones((65, 65), np.uint8)
 distanceKernel = 5
+
+class occupancyGrid():
+    def __init__(self):
+        self.occupancyGrid = None
+        self.distanceGrid = None
+        self.carValues = (0, 0, 0) # World pos, then angle (x, y, theta). The angle measured is yaw
+
+    def updateData(self, image):
+        height, width = image.shape
+        
+        carVals = get_car_data()
+        self.carValues = (carVals.carPos[0], carVals.carPos[1], carVals.carRot[2])
+        self.occupancyGrid = create_occupancy_grid(image, width, height)
+        self.distanceGrid = create_distance_grid(self.occupancyGrid) 
+
+    def clearPoint(self, point, radius):
+        clear_point(self.occupancyGrid, point, radius)
 
 def inverse_perspective_warp(image, imageWidth, imageHeight):
     src_pts = IMAGE_START_CORNERS * np.array([imageWidth, imageHeight], dtype=np.float32)
