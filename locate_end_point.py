@@ -6,8 +6,6 @@ gap = .25
 def find_end_point(dilated):
     height, width = dilated.shape[:2]
 
-    
-
     for i in range(height):
         left = int(width * gap)
         right = width - left - 1

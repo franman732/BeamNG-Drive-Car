@@ -1,5 +1,6 @@
 import numpy as np
 import cv2
+from dataclasses import dataclass
 
 IMAGE_START_CORNERS = np.array([ # actual pixel values are found by multiplying by width and height to corresponding terms.
                         (0, 1),
@@ -42,7 +43,8 @@ def create_occupancy_grid(image, imageWidth, imageHeight):
 
 def clear_point(image, point, radius): # This is simply to clear a small area around a point if it is occupied. Mainly for start and end squares.
     center = (int(point[0]), int(point[1]))
-    cv2.circle(image, center, int(radius), 0, -1)
+    if image[center[1], center[0]] != 0:
+        cv2.circle(image, center, int(radius), 0, -1)
 
 def create_distance_grid(dilated):
     d_max = 25

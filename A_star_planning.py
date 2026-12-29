@@ -81,8 +81,8 @@ def clean_path(path):
     return waypoints
     
 
-def create_path(occupancy, start, end):
-    uncleanedPath = A_star(occupancy, start, end)
+def create_path(occupancy, start, end, penalty): # Outputs a list of A* waypoints
+    uncleanedPath = A_star(occupancy, start, end, penalty)
     cleanedPath = clean_path(uncleanedPath)
 
     return cleanedPath
