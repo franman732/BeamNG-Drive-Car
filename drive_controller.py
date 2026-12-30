@@ -1,0 +1,961 @@
+
+from get_data import get_car_data
+from create_velocity_profiles import (
+    build_linear_velocity_profile,
+    WHEELBASE,
+    MAX_STEERING_ANGLE,
+    MAX_VELOCITY
+)
+from main import START_POINT
+
+import numpy as np
+import threading
+import time
+
+
+# --------------------------------------------------
+# DRIVE CONTROLLER CONFIGURATION
+# --------------------------------------------------
+
+LOOKAHEAD_DIST = 0.45
+LOOKAHEAD_GAIN = 0.15
+
+MIN_LOOKAHEAD = 0.35
+MAX_LOOKAHEAD = 1.0
+
+METERS_PER_PIXEL = 0.05
+
+
+class DriveController:
+
+    def __init__(self, updateRate=60):
+
+        if updateRate <= 0:
+            raise ValueError("Update rate must be greater than zero.")
+
+        # Controller loop configuration
+        self.updateRate = updateRate
+        self.updateInterval = 1.0 / updateRate
+
+        # Thread management
+        self.running = False
+        self.thread = None
+        self.stopEvent = threading.Event()
+
+        # Shared trajectory information
+        self.trajectoryLock = threading.Lock()
+        self._startData = None
+        self.trajectoryVersion = 0
+
+        # Controller output information
+        self.outputLock = threading.Lock()
+
+        self.targetSteering = 0.0
+        self.targetVelocity = 0.0
+        self.currentVelocity = 0.0
+        self.currentCurvature = 0.0
+
+        # Active trajectory information
+        self.activeVersion = -1
+        self.trajectoryProgress = 0
+
+        self.interpolatedPath = None
+        self.pathPositions = None
+
+        self.cumulativeDistances = None
+        self.curvature = None
+        self.forwardVelProfile = None
+
+        # Captured reference pose
+        self.referencePosition = None
+        self.referenceYaw = None
+
+        # Current vehicle position in occupancy-grid coordinates
+        self.carOccPos = np.array([0.0, 0.0])
+        self.carOccAngle = 0.0
+
+        # Vehicle speed at trajectory capture
+        self.carSpeed = 0.0
+
+    # --------------------------------------------------
+    # TRAJECTORY INPUT
+    # --------------------------------------------------
+
+    @property
+    def startData(self):
+
+        with self.trajectoryLock:
+            return self._startData
+
+    @startData.setter
+    def startData(self, newData):
+
+        with self.trajectoryLock:
+
+            self._startData = newData
+            self.trajectoryVersion += 1
+
+    def updateTrajectory(self, newData):
+
+        """
+        Supply a new trajectory package.
+
+        This can also be done by assigning directly to startData.
+        Either method increments the trajectory version.
+        """
+
+        self.startData = newData
+
+    def _getLatestTrajectory(self):
+
+        with self.trajectoryLock:
+
+            return (
+                self._startData,
+                self.trajectoryVersion
+            )
+
+    # --------------------------------------------------
+    # PUBLIC FUNCTIONS
+    # --------------------------------------------------
+
+    @staticmethod
+    def wrap_angle(angle):
+
+        return (angle + np.pi) % (2.0 * np.pi) - np.pi
+
+    def start(self):
+
+        """Start the persistent drive controller thread."""
+
+        if self.thread is not None and self.thread.is_alive():
+            return
+
+        self.stopEvent.clear()
+        self.running = True
+
+        self.thread = threading.Thread(
+            target=self._controllerLoop,
+            daemon=True
+        )
+
+        self.thread.start()
+
+    def stop(self):
+
+        """Stop the controller thread."""
+
+        self.running = False
+        self.stopEvent.set()
+
+        if self.thread is not None:
+
+            if self.thread is not threading.current_thread():
+                self.thread.join()
+
+        self.thread = None
+
+        self._setSafeOutputs()
+
+    @staticmethod
+    def calculateLookaheadDistance(currentVelocity):
+
+        lookaheadDistance = (
+            LOOKAHEAD_DIST
+            + LOOKAHEAD_GAIN * abs(currentVelocity)
+        )
+
+        return np.clip(
+            lookaheadDistance,
+            MIN_LOOKAHEAD,
+            MAX_LOOKAHEAD
+        )
+
+    # --------------------------------------------------
+    # COORDINATE TRANSFORMATIONS
+    # --------------------------------------------------
+
+    @staticmethod
+    def transformToOccupancyGrid(
+        deltaX,
+        deltaY,
+        deltaAngle,
+        pixelsPerMeter,
+        initialGridPosition,
+        referenceYaw
+    ):
+
+        # Convert global displacement into the original
+        # vehicle's forward and left coordinate directions.
+
+        c = np.cos(referenceYaw)
+        s = np.sin(referenceYaw)
+
+        forwardDisplacement = (
+            deltaX * s - deltaY * c
+        )
+
+        leftDisplacement = (
+            deltaX * c + deltaY * s
+        )
+
+        # Occupancy-grid x points right.
+        # Occupancy-grid y points down.
+
+        pixelDisplacement = np.array([
+            -leftDisplacement * pixelsPerMeter,
+            -forwardDisplacement * pixelsPerMeter
+        ])
+
+        currentGridPosition = (
+            np.asarray(initialGridPosition, dtype=float)
+            + pixelDisplacement
+        )
+
+        # Positive BeamNG yaw corresponds to a left turn.
+        # Positive image rotation corresponds to a right turn.
+
+        gridAngle = -deltaAngle
+
+        gridAngle = DriveController.wrap_angle(gridAngle)
+
+        return currentGridPosition, gridAngle
+
+    @staticmethod
+    def gridPointToVehicleCoordinates(
+        targetPoint,
+        currentGridPosition,
+        gridAngle
+    ):
+
+        delta = (
+            np.asarray(targetPoint, dtype=float)
+            - np.asarray(currentGridPosition, dtype=float)
+        )
+
+        dx = delta[0]
+        dy = delta[1]
+
+        c = np.cos(gridAngle)
+        s = np.sin(gridAngle)
+
+        forward = s * dx - c * dy
+        left = -c * dx - s * dy
+
+        return np.array([forward, left])
+
+    # --------------------------------------------------
+    # VEHICLE STATE
+    # --------------------------------------------------
+
+    @staticmethod
+    def calculateLongitudinalVelocity(
+        globalVelocity,
+        currentHeading
+    ):
+
+        velocityX = globalVelocity[0]
+        velocityY = globalVelocity[1]
+
+        # BeamNG vehicle forward direction:
+        # [sin(yaw), -cos(yaw)]
+
+        longitudinalVelocity = (
+            velocityX * np.sin(currentHeading)
+            - velocityY * np.cos(currentHeading)
+        )
+
+        return longitudinalVelocity
+
+    # --------------------------------------------------
+    # PATH TRACKING
+    # --------------------------------------------------
+
+    @staticmethod
+    def find_closest_point(interpolatedPoints, currentPos):
+
+        currentPos = np.asarray(currentPos, dtype=float)
+
+        if len(interpolatedPoints) == 0:
+            raise ValueError("Interpolated path cannot be empty.")
+
+        distances = np.linalg.norm(
+            interpolatedPoints - currentPos,
+            axis=1
+        )
+
+        closestIndex = int(np.argmin(distances))
+
+        return (
+            closestIndex,
+            interpolatedPoints[closestIndex],
+            distances[closestIndex]
+        )
+
+    @staticmethod
+    def calculatePurePursuit(targetLocal):
+
+        forward = targetLocal[0]
+        left = targetLocal[1]
+
+        lookaheadDistance = np.linalg.norm(targetLocal)
+
+        if lookaheadDistance < 1e-6:
+            return 0.0, 0.0
+
+        curvature = (
+            2.0 * left / (lookaheadDistance ** 2)
+        )
+
+        steeringAngle = np.arctan(
+            WHEELBASE * curvature
+        )
+
+        steeringAngle = np.clip(
+            steeringAngle,
+            -MAX_STEERING_ANGLE,
+            MAX_STEERING_ANGLE
+        )
+
+        return steeringAngle, curvature
+
+    @staticmethod
+    def getVelocityTarget(
+        velocityProfile,
+        cumulativeDistances,
+        closestIndex
+    ):
+
+        return min(
+            velocityProfile[closestIndex],
+            MAX_VELOCITY
+        )
+
+    # --------------------------------------------------
+    # PATH PROCESSING
+    # --------------------------------------------------
+
+    @staticmethod
+    def _prepareInterpolatedPath(path):
+
+        """
+        Validate the interpolated path and remove duplicate
+        consecutive positions.
+
+        The expected path structure is:
+            (positions, velocities, accelerations)
+        """
+
+        if path is None or len(path) != 3:
+
+            raise ValueError(
+                "Path must contain positions, velocities, and accelerations."
+            )
+
+        positions, velocities, accelerations = path
+
+        positions = np.asarray(positions, dtype=float)
+        velocities = np.asarray(velocities, dtype=float)
+        accelerations = np.asarray(accelerations, dtype=float)
+
+        if positions.ndim != 2 or positions.shape[1] != 2:
+
+            raise ValueError(
+                "Path positions must have shape (N, 2)."
+            )
+
+        if velocities.shape != positions.shape:
+            raise ValueError("Path velocity dimensions do not match positions.")
+
+        if accelerations.shape != positions.shape:
+            raise ValueError("Path acceleration dimensions do not match positions.")
+
+        if not (
+            np.all(np.isfinite(positions))
+            and np.all(np.isfinite(velocities))
+            and np.all(np.isfinite(accelerations))
+        ):
+
+            raise ValueError("Path contains non-finite values.")
+
+        # Remove consecutive duplicate positions.
+        # This prevents zero-length segments from causing
+        # numerical problems in curvature calculations.
+
+        segmentLengths = np.linalg.norm(
+            np.diff(positions, axis=0),
+            axis=1
+        )
+
+        keepPoints = np.concatenate((
+            [True],
+            segmentLengths > 1e-9
+        ))
+
+        positions = positions[keepPoints]
+        velocities = velocities[keepPoints]
+        accelerations = accelerations[keepPoints]
+
+        if len(positions) < 3:
+
+            raise ValueError(
+                "Interpolated path must contain at least three unique points."
+            )
+
+        return (
+            positions,
+            velocities,
+            accelerations
+        )
+
+    @staticmethod
+    def calculatePathCurvature(positions):
+
+        """
+        Calculate geometric curvature directly from path positions.
+
+        The input positions are in occupancy-grid pixels.
+        The returned curvature is in inverse meters.
+        """
+
+        differences = np.diff(positions, axis=0)
+
+        segmentLengths = np.linalg.norm(
+            differences,
+            axis=1
+        )
+
+        cumulativeDistances = np.concatenate((
+            [0.0],
+            np.cumsum(segmentLengths)
+        ))
+
+        # Differentiate using the actual distance between points.
+        # This does not require perfectly uniform point spacing.
+
+        dx = np.gradient(
+            positions[:, 0],
+            cumulativeDistances,
+            edge_order=2
+        )
+
+        dy = np.gradient(
+            positions[:, 1],
+            cumulativeDistances,
+            edge_order=2
+        )
+
+        d2x = np.gradient(
+            dx,
+            cumulativeDistances,
+            edge_order=2
+        )
+
+        d2y = np.gradient(
+            dy,
+            cumulativeDistances,
+            edge_order=2
+        )
+
+        numerator = dx * d2y - dy * d2x
+
+        denominator = (
+            dx ** 2 + dy ** 2
+        ) ** 1.5
+
+        curvaturePixels = np.divide(
+            numerator,
+            denominator,
+            out=np.zeros_like(numerator),
+            where=denominator > 1e-9
+        )
+
+        # Convert inverse pixels into inverse meters.
+        curvatureMeters = (
+            curvaturePixels / METERS_PER_PIXEL
+        )
+
+        return curvatureMeters
+
+    def _buildTrajectory(self, newData, newVersion):
+
+        """
+        Prepare a newly supplied trajectory.
+
+        This function does NOT perform A* or interpolation.
+        It only processes the already interpolated path.
+        """
+
+        if newData.path is None:
+
+            raise ValueError("No interpolated path was supplied.")
+
+        if newData.carValues is None or len(newData.carValues) != 4:
+
+            raise ValueError("Invalid captured vehicle data.")
+
+        # --------------------------------------------------
+        # 1. GET THE ALREADY INTERPOLATED PATH
+        # --------------------------------------------------
+
+        positions, velocities, accelerations = (
+            self._prepareInterpolatedPath(newData.path)
+        )
+
+        finalPath = (
+            positions,
+            velocities,
+            accelerations
+        )
+
+        # --------------------------------------------------
+        # 2. CALCULATE PATH CURVATURE
+        # --------------------------------------------------
+
+        curvature = self.calculatePathCurvature(positions)
+
+        # --------------------------------------------------
+        # 3. CALCULATE CAPTURE-TIME LONGITUDINAL VELOCITY
+        # --------------------------------------------------
+
+        captureVelocity = newData.carValues[3]
+        captureYaw = float(newData.carValues[2])
+
+        if captureVelocity is None:
+
+            raise ValueError(
+                "Captured vehicle velocity is unavailable."
+            )
+
+        startSpeed = self.calculateLongitudinalVelocity(
+            captureVelocity,
+            captureYaw
+        )
+
+        # The velocity profile is for forward driving.
+        startSpeed = np.clip(
+            startSpeed,
+            0.0,
+            MAX_VELOCITY
+        )
+
+        # --------------------------------------------------
+        # 4. BUILD THE VELOCITY PROFILE
+        # --------------------------------------------------
+
+        # The endpoint is the end of the current planning
+        # horizon, not necessarily a location where the car
+        # should stop.
+
+        velocityProfile = build_linear_velocity_profile(
+            finalPath,
+            curvature,
+            startSpeed,
+            MAX_VELOCITY
+        )
+
+        velocityProfile = np.asarray(
+            velocityProfile,
+            dtype=float
+        )
+
+        if velocityProfile.shape != (len(positions),):
+
+            raise ValueError(
+                "Velocity profile does not match the path length."
+            )
+
+        if not np.all(np.isfinite(velocityProfile)):
+
+            raise ValueError(
+                "Velocity profile contains non-finite values."
+            )
+
+        velocityProfile = np.clip(
+            velocityProfile,
+            0.0,
+            MAX_VELOCITY
+        )
+
+        # --------------------------------------------------
+        # 5. CALCULATE CUMULATIVE PATH DISTANCE
+        # --------------------------------------------------
+
+        differences = np.diff(
+            positions,
+            axis=0
+        )
+
+        segmentDistances = (
+            np.linalg.norm(differences, axis=1)
+            * METERS_PER_PIXEL
+        )
+
+        cumulativeDistances = np.concatenate((
+            [0.0],
+            np.cumsum(segmentDistances)
+        ))
+
+        # --------------------------------------------------
+        # 6. SAVE THE CAPTURED REFERENCE POSE
+        # --------------------------------------------------
+
+        referencePosition = np.asarray(
+            newData.carValues[:2],
+            dtype=float
+        )
+
+        referenceYaw = float(newData.carValues[2])
+
+        if not (
+            np.all(np.isfinite(referencePosition))
+            and np.isfinite(referenceYaw)
+        ):
+
+            raise ValueError("Invalid reference vehicle pose.")
+
+        # --------------------------------------------------
+        # 7. COMMIT THE NEW TRAJECTORY
+        # --------------------------------------------------
+
+        # Only install this path if it is still the newest
+        # trajectory. This prevents an older path from
+        # replacing a newer one after processing.
+
+        with self.trajectoryLock:
+
+            if self.trajectoryVersion != newVersion:
+                return False
+
+            self.interpolatedPath = finalPath
+            self.pathPositions = positions
+
+            self.curvature = curvature
+            self.forwardVelProfile = velocityProfile
+            self.cumulativeDistances = cumulativeDistances
+
+            self.referencePosition = referencePosition
+            self.referenceYaw = referenceYaw
+
+            self.carSpeed = startSpeed
+
+            # Reset tracking for the new path.
+            self.trajectoryProgress = 0
+
+            self.carOccPos = np.asarray(
+                START_POINT,
+                dtype=float
+            )
+
+            self.carOccAngle = 0.0
+
+            self.activeVersion = newVersion
+
+        return True
+
+    # --------------------------------------------------
+    # CONTROLLER OUTPUT
+    # --------------------------------------------------
+
+    def _calculateControllerOutput(self, currentCarData):
+
+        """
+        Calculate steering and velocity targets using the
+        currently active trajectory.
+        """
+
+        if self.pathPositions is None:
+            return
+
+        if self.forwardVelProfile is None:
+            return
+
+        # --------------------------------------------------
+        # 1. GET CURRENT VEHICLE POSE
+        # --------------------------------------------------
+
+        currentCarPos = np.asarray(
+            currentCarData.carPos[:2],
+            dtype=float
+        )
+
+        currentCarYaw = float(
+            currentCarData.carRot[2]
+        )
+
+        currentCarVel = currentCarData.carVel
+
+        if not (
+            np.all(np.isfinite(currentCarPos))
+            and np.isfinite(currentCarYaw)
+        ):
+
+            raise ValueError("Invalid current vehicle pose.")
+
+        # --------------------------------------------------
+        # 2. TRANSFORM GLOBAL POSITION INTO GRID COORDINATES
+        # --------------------------------------------------
+
+        deltaPosition = (
+            currentCarPos - self.referencePosition
+        )
+
+        deltaYaw = self.wrap_angle(
+            currentCarYaw - self.referenceYaw
+        )
+
+        pixelsPerMeter = 1.0 / METERS_PER_PIXEL
+
+        self.carOccPos, self.carOccAngle = (
+            self.transformToOccupancyGrid(
+                deltaPosition[0],
+                deltaPosition[1],
+                deltaYaw,
+                pixelsPerMeter,
+                START_POINT,
+                self.referenceYaw
+            )
+        )
+
+        # --------------------------------------------------
+        # 3. CALCULATE CURRENT LONGITUDINAL VELOCITY
+        # --------------------------------------------------
+
+        currentVelocity = self.calculateLongitudinalVelocity(
+            currentCarVel,
+            currentCarYaw
+        )
+
+        # --------------------------------------------------
+        # 4. FIND CLOSEST POINT ON THE PATH
+        # --------------------------------------------------
+
+        closestIndex, closestPoint, closestDistance = (
+            self.find_closest_point(
+                self.pathPositions,
+                self.carOccPos
+            )
+        )
+
+        self.trajectoryProgress = closestIndex
+
+        # --------------------------------------------------
+        # 5. FIND LOOKAHEAD TARGET
+        # --------------------------------------------------
+
+        lookaheadDistance = self.calculateLookaheadDistance(
+            currentVelocity
+        )
+
+        targetDistance = (
+            self.cumulativeDistances[closestIndex]
+            + lookaheadDistance
+        )
+
+        targetIndex = int(np.searchsorted(
+            self.cumulativeDistances,
+            targetDistance,
+            side="left"
+        ))
+
+        targetIndex = min(
+            targetIndex,
+            len(self.pathPositions) - 1
+        )
+
+        targetPoint = self.pathPositions[targetIndex]
+
+        # --------------------------------------------------
+        # 6. PURE PURSUIT STEERING
+        # --------------------------------------------------
+
+        targetLocalPixels = self.gridPointToVehicleCoordinates(
+            targetPoint,
+            self.carOccPos,
+            self.carOccAngle
+        )
+
+        # Pure Pursuit requires meters, not pixels.
+
+        targetLocalMeters = (
+            targetLocalPixels * METERS_PER_PIXEL
+        )
+
+        targetSteering, currentCurvature = (
+            self.calculatePurePursuit(
+                targetLocalMeters
+            )
+        )
+
+        # --------------------------------------------------
+        # 7. VELOCITY TARGET
+        # --------------------------------------------------
+
+        targetVelocity = self.getVelocityTarget(
+            self.forwardVelProfile,
+            self.cumulativeDistances,
+            closestIndex
+        )
+
+        # --------------------------------------------------
+        # 8. STORE CONTROLLER OUTPUTS
+        # --------------------------------------------------
+
+        with self.outputLock:
+
+            self.targetSteering = float(targetSteering)
+            self.targetVelocity = float(targetVelocity)
+            self.currentCurvature = float(currentCurvature)
+            self.currentVelocity = float(currentVelocity)
+
+    def _setSafeOutputs(self):
+
+        """Set outputs to neutral values."""
+
+        with self.outputLock:
+
+            self.targetSteering = 0.0
+            self.targetVelocity = 0.0
+            self.currentVelocity = 0.0
+            self.currentCurvature = 0.0
+
+    def getControllerOutput(self):
+
+        """
+        Safely retrieve the most recent controller outputs.
+        """
+
+        with self.outputLock:
+
+            return {
+                "targetSteering": self.targetSteering,
+                "targetVelocity": self.targetVelocity,
+                "currentVelocity": self.currentVelocity,
+                "currentCurvature": self.currentCurvature
+            }
+
+    def _clearActiveTrajectory(self, newVersion):
+
+        """Discard the old trajectory before switching paths."""
+
+        self.interpolatedPath = None
+        self.pathPositions = None
+
+        self.cumulativeDistances = None
+        self.curvature = None
+        self.forwardVelProfile = None
+
+        self.referencePosition = None
+        self.referenceYaw = None
+
+        self.trajectoryProgress = 0
+
+        self.carOccPos = np.asarray(
+            START_POINT,
+            dtype=float
+        )
+
+        self.carOccAngle = 0.0
+
+        self.activeVersion = newVersion
+
+        self._setSafeOutputs()
+
+    # --------------------------------------------------
+    # MAIN CONTROLLER LOOP
+    # --------------------------------------------------
+
+    def _controllerLoop(self):
+
+        """Persistent controller thread running at the configured rate."""
+
+        nextUpdate = time.perf_counter()
+
+        while self.running and not self.stopEvent.is_set():
+
+            # Schedule the next update.
+            nextUpdate += self.updateInterval
+
+            # --------------------------------------------------
+            # 1. CHECK FOR NEW TRAJECTORY DATA
+            # --------------------------------------------------
+
+            newData, newVersion = self._getLatestTrajectory()
+
+            if newVersion != self.activeVersion:
+
+                # Immediately discard the old path.
+                self._clearActiveTrajectory(newVersion)
+
+                if newData is not None:
+
+                    try:
+
+                        self._buildTrajectory(
+                            newData,
+                            newVersion
+                        )
+
+                    except Exception as error:
+
+                        print(
+                            "DriveController trajectory error:",
+                            error
+                        )
+
+                        self._clearActiveTrajectory(newVersion)
+
+            # --------------------------------------------------
+            # 2. UPDATE DRIVE CONTROLLER
+            # --------------------------------------------------
+
+            if self.pathPositions is not None:
+
+                try:
+
+                    currentCarData = get_car_data()
+
+                    if currentCarData is not None:
+
+                        self._calculateControllerOutput(
+                            currentCarData
+                        )
+
+                    else:
+
+                        self._setSafeOutputs()
+
+                except Exception as error:
+
+                    print(
+                        "DriveController update error:",
+                        error
+                    )
+
+                    self._setSafeOutputs()
+
+            else:
+
+                self._setSafeOutputs()
+
+            # --------------------------------------------------
+            # 3. CONTROL LOOP TIMING
+            # --------------------------------------------------
+
+            remaining = (
+                nextUpdate - time.perf_counter()
+            )
+
+            if remaining > 0:
+
+                self.stopEvent.wait(remaining)
+
+            else:
+
+                # Processing took longer than the update interval.
+                # Reset the deadline instead of executing catch-up frames.
+
+                nextUpdate = time.perf_counter()
+
+        self.running = False
+        self._setSafeOutputs()

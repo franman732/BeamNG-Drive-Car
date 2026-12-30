@@ -25,6 +25,7 @@ class cameraData:
 class carData:
     carPos: np.ndarray
     carRot: np.ndarray
+    carVel: np.ndarray
     calculatedUp: np.ndarray | None
 
 class BeamNGData:
@@ -172,6 +173,7 @@ class BeamNGData:
         ) = self.currentCameraPacket[1:]
 
         self.carPos = np.array([carX, carY, carZ], dtype=np.float64)
+        self.carVel = np.array([velX, velY], dtype=np.float64)
         self.camPos = np.array([camX, camY, camZ], dtype=np.float64)
         self.camWorldPos = self.camPos.copy()
         self.camRot = np.array([camRoll, camPitch, camYaw], dtype=np.float64)
@@ -190,11 +192,8 @@ class BeamNGData:
         self._car_snapshot = carData(
             carPos=_readonly_copy(self.carPos),
             carRot=_readonly_copy(self.carRot),
-            measuredUp=_readonly_copy(self.measuredUp),
-            normMeasuredUp=_readonly_copy(self.normMeasuredUp),
+            carVel=_readonly_copy(self.carVel),
             calculatedUp=_readonly_copy(self.calculatedUp),
-            Q=_readonly_copy(self.Q),
-            G=_readonly_copy(self.G),
         )
 
     def formatData(self) -> None:

@@ -1,9 +1,10 @@
 import numpy as np
 from dataclasses import dataclass
 from typing import List, Tuple, Callable, Optional
+from drive_controller import DESIREDRESOLUTION 
 
 STEP_SIZE = 0.07               # [m] Constant spatial distance between trajectory points
-MIN_WAYPOINT_DIST = 0.15       # [m] Minimum spacing when pruning raw A* grid points
+MIN_WAYPOINT_DIST = 0.15 / DESIREDRESOLUTION      # [m] Minimum spacing when pruning raw A* grid points
 
 def build_two_point_spline(
     p0: np.ndarray,
@@ -44,23 +45,20 @@ def build_two_point_spline(
 
     return t, pos, vel, acc
 
-def prune_astar_waypoints(
-    waypoints: List[Tuple[float, float]],
-    min_dist: float = MIN_WAYPOINT_DIST
-) -> np.ndarray:
-    """Removes collinear staircase points and overly dense points from raw A* output."""
+def prune_astar_waypoints(waypoints):
     pts = np.asarray(waypoints, dtype=float)
+
     if len(pts) <= 2:
         return pts
 
-    spaced = [waypoints[0]]
-    for i in range(1, len(waypoints) - 1):
-        if np.linalg.norm(waypoints[i] - spaced[-1]) >= min_dist:
-            spaced.append(waypoints[i])
-    if np.linalg.norm(waypoints[-1] - spaced[-1]) < 1e-6 and len(spaced) > 1:
-        spaced[-1] = waypoints[-1]
-    else:
-        spaced.append(waypoints[-1])
+    spaced = [pts[0]]
+
+    for i in range(1, len(pts) - 1):
+        if np.linalg.norm(pts[i] - spaced[-1]) >= MIN_WAYPOINT_DIST:
+            spaced.append(pts[i])
+
+    if np.linalg.norm(pts[-1] - spaced[-1]) > 1e-6:
+        spaced.append(pts[-1])
 
     return np.asarray(spaced, dtype=float)
 
@@ -95,13 +93,35 @@ def compute_waypoint_tangents(
     return tangents
 
 def collision_checker(pos, image):
-    x = int(pos[0])
-    y = int(pos[1])
+    points = np.asarray(pos, dtype=float)
 
-    if image[y, x] != 0:
-        return True
+    singlePoint = points.ndim == 1
 
-    return False
+    if singlePoint:
+        points = points.reshape(1, 2)
+
+    height, width = image.shape[:2]
+
+    x = np.rint(points[:, 0]).astype(int)
+    y = np.rint(points[:, 1]).astype(int)
+
+    outOfBounds = (
+        (x < 0) |
+        (x >= width) |
+        (y < 0) |
+        (y >= height)
+    )
+
+    collision = np.ones(len(points), dtype=bool)
+
+    valid = ~outOfBounds
+
+    collision[valid] = image[y[valid], x[valid]] != 0
+
+    if singlePoint:
+        return bool(collision[0])
+
+    return bool(np.any(collision))
 
 def subdivide_fn(p1: np.ndarray, p2: np.ndarray) -> np.ndarray:
     """
@@ -169,48 +189,80 @@ def build_collision_free_spline(
 # ==============================================================================
 # 5. ARC-LENGTH RESAMPLING (Constant 0.07m Steps)
 # ==============================================================================
-def resample_constant_arc_length(
-    derivatives: Tuple[np.ndarray, np.ndarray, np.ndarray],
-    step_size: float = STEP_SIZE
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Resamples dense spline arrays so every consecutive point is spaced by `step_size`."""
-    pos, vel, acc = derivatives
-    
+def resample_constant_arc_length(path):
+    pos = np.asarray(path[0], dtype=float)
+
+    if len(pos) < 3:
+        raise ValueError("The interpolated path needs at least three points.")
+
     diffs = np.diff(pos, axis=0)
-    seg_lengths = np.linalg.norm(diffs, axis=1)
-    cum_s = np.concatenate([[0.0], np.cumsum(seg_lengths)])
-    total_length = cum_s[-1]
+    segLengths = np.linalg.norm(diffs, axis=1)
 
-    if total_length < step_size:
-        return pos, vel, acc
+    cumulativeDistances = np.concatenate((
+        [0.0],
+        np.cumsum(segLengths)
+    ))
 
-    # Target arc-length grid: 0.00, 0.07, 0.14, ..., total_length
-    num_steps = int(np.floor(total_length / step_size)) + 1
-    s_target = np.linspace(0.0, (num_steps - 1) * step_size, num_steps)
+    totalDistance = cumulativeDistances[-1]
 
-    # Interpolate position, 1st derivative, and 2nd derivative along arc length s
-    pos_resampled = np.column_stack([
-        np.interp(s_target, cum_s, pos[:, 0]),
-        np.interp(s_target, cum_s, pos[:, 1]),
-    ])
-    vel_resampled = np.column_stack([
-        np.interp(s_target, cum_s, vel[:, 0]),
-        np.interp(s_target, cum_s, vel[:, 1]),
-    ])
-    acc_resampled = np.column_stack([
-        np.interp(s_target, cum_s, acc[:, 0]),
-        np.interp(s_target, cum_s, acc[:, 1]),
-    ])
+    if totalDistance <= 1e-6:
+        raise ValueError("Interpolated path has zero length.")
 
-    return pos_resampled, vel_resampled, acc_resampled
+    stepSizePixels = STEP_SIZE / DESIREDRESOLUTION
+
+    sTarget = np.arange(
+        0.0,
+        totalDistance,
+        stepSizePixels
+    )
+
+    if len(sTarget) == 0 or totalDistance - sTarget[-1] > 1e-6:
+        sTarget = np.append(sTarget, totalDistance)
+
+    posResampled = np.column_stack((
+        np.interp(sTarget, cumulativeDistances, pos[:, 0]),
+        np.interp(sTarget, cumulativeDistances, pos[:, 1])
+    ))
+
+    # Derivatives with respect to arc length in pixels.
+    velResampled = np.gradient(
+        posResampled,
+        sTarget,
+        axis=0,
+        edge_order=2
+    )
+
+    accResampled = np.gradient(
+        velResampled,
+        sTarget,
+        axis=0,
+        edge_order=2
+    )
+
+    return posResampled, velResampled, accResampled
 
 def interpolate(waypoints, occupancy):
-    endPoint = np.asarray(waypoints[-1])
-    endingTangent = compute_segment_direction(np.asarray(waypoints[-1]), np.asarray(endPoint))
-    startingTangent = (0, -1)
+    waypoints = np.asarray(waypoints, dtype=float)
 
-    pruned_A_Star = prune_astar_waypoints(waypoints)
-    unstandardizedPath = build_collision_free_spline(pruned_A_Star, startingTangent, endingTangent, occupancy)
+    if len(waypoints) < 2:
+        raise ValueError("At least two waypoints are required.")
+
+    prunedAStar = prune_astar_waypoints(waypoints)
+
+    startingTangent = np.array([0.0, -1.0])
+
+    endingTangent = compute_segment_direction(
+        prunedAStar[-2],
+        prunedAStar[-1]
+    )
+
+    unstandardizedPath = build_collision_free_spline(
+        prunedAStar,
+        startingTangent,
+        endingTangent,
+        occupancy
+    )
+
     finalPath = resample_constant_arc_length(unstandardizedPath)
 
     return finalPath

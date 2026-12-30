@@ -1,7 +1,6 @@
 import numpy as np
 from main import DESIREDRESOLUTION
 
-LOOKAHEAD_DIST = 0.49          # [m] Lookahead distance for Pure Pursuit / velocity planning
 WHEELBASE = 2.65               # [m] Distance between front and rear axles (L) This is hardcoded for the Civetta Scintilla GTs Spyder
 MAX_STEERING_ANGLE = 0.5688      # [rad] Max front-wheel steering angle (~24 deg) This is also hardcoded
 MAX_VELOCITY = 5.0             # [m/s] Top straight-line speed
@@ -37,85 +36,6 @@ def calculate_heading(interpolatedPath):
         headings.append(heading)
 
     return headings
-
-def wrap_angle(angle):
-    return (angle + np.pi) % (2.0 * np.pi) - np.pi
-
-def world_to_grid_pose(
-    worldPos: np.ndarray,
-    worldDir: np.ndarray,
-    captureWorldPos: np.ndarray,
-    captureWorldDir: np.ndarray,
-    startPos: np.ndarray,
-    metersPerPixel: float
-) -> np.ndarray:
-
-    worldPos = np.asarray(worldPos, dtype=float)[:2]
-    captureWorldPos = np.asarray(captureWorldPos, dtype=float)[:2]
-
-    worldDir = np.asarray(worldDir, dtype=float)[:2]
-    captureWorldDir = np.asarray(captureWorldDir, dtype=float)[:2]
-
-    startPos = np.asarray(startPos, dtype=float)
-
-    if metersPerPixel <= 0:
-        raise ValueError("metersPerPixel must be positive.")
-
-    # Normalize forward direction vectors
-    worldDir /= np.linalg.norm(worldDir)
-    captureWorldDir /= np.linalg.norm(captureWorldDir)
-
-    # Calculate world displacement
-    delta = worldPos - captureWorldPos
-
-    # Determine grid directions using the captured forward vector
-    gridUp = captureWorldDir
-    gridRight = np.array([gridUp[1], -gridUp[0]])
-
-    # Project world displacement into grid coordinates
-    gridX = np.dot(delta, gridRight)
-    gridY = np.dot(delta, gridUp)
-
-    # Convert meters into occupancy-grid pixels
-    pixelX = startPos[0] + gridX / metersPerPixel
-    pixelY = startPos[1] - gridY / metersPerPixel
-
-    # Calculate relative heading change
-    cross = (
-        captureWorldDir[0] * worldDir[1]
-        - captureWorldDir[1] * worldDir[0]
-    )
-
-    dot = np.dot(captureWorldDir, worldDir)
-
-    deltaAngle = np.arctan2(cross, dot)
-
-    return np.array([
-        pixelX,
-        pixelY,
-        wrap_angle(deltaAngle)
-    ])
-
-def find_closest_point(interpolatedPoints, desiredHeadings, currentPos):
-    
-    interpolatedPoints = np.column_stack((interpolatedPoints, desiredHeadings))
-    currentPos = np.asarray(currentPos, dtype=float)
-
-    if len(interpolatedPoints) == 0:
-        raise ValueError("Interpolated path cannot be empty.")
-
-    distances = np.linalg.norm(
-        interpolatedPoints - currentPos,
-        axis=1
-    )
-
-    closestIndex = np.argmin(distances)
-
-    return (
-        closestIndex,
-        interpolatedPoints[closestIndex],
-        distances[closestIndex]
-    )
 
 def build_linear_velocity_profile(interpolatedPath, curvature, startSpeed=0.0, endSpeed=0.0):
     pos, vel, acc = interpolatedPath

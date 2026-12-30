@@ -2,6 +2,10 @@ import numpy as np
 import cv2
 from dataclasses import dataclass
 from get_data import get_car_data
+from main import START_POINT
+from locate_end_point import find_end_point
+from path_interpolation import interpolate
+from A_star_planning import create_path
 
 IMAGE_START_CORNERS = np.array([ # actual pixel values are found by multiplying by width and height to corresponding terms.
                         (0, 1),
@@ -28,18 +32,23 @@ class occupancyGrid():
     def __init__(self):
         self.occupancyGrid = None
         self.distanceGrid = None
-        self.carValues = (0, 0, 0) # World pos, then angle (x, y, theta). The angle measured is yaw
+        self.path = None
+        self.carValues = (0, 0, 0, None) # World pos, then angle (x, y, theta). The angle measured is yaw
+        self.endPoint = None
 
     def updateData(self, image):
         height, width = image.shape
         
         carVals = get_car_data()
-        self.carValues = (carVals.carPos[0], carVals.carPos[1], carVals.carRot[2])
+        self.carValues = (carVals.carPos[0], carVals.carPos[1], carVals.carRot[2], carVals.carVel)
         self.occupancyGrid = create_occupancy_grid(image, width, height)
         self.distanceGrid = create_distance_grid(self.occupancyGrid) 
+        self.endPoint = find_end_point(self.occupancyGrid)
+        waypoints = create_path(self.occupancyGrid, START_POINT, self.endPoint, self.distanceGrid)
+        self.path = interpolate(waypoints, self.occupancyGrid)
 
-    def clearPoint(self, point, radius):
-        clear_point(self.occupancyGrid, point, radius)
+        clear_point(self.occupancyGrid, START_POINT, 5)
+        clear_point(self.occupancyGrid, self.endPoint, 5)
 
 def inverse_perspective_warp(image, imageWidth, imageHeight):
     src_pts = IMAGE_START_CORNERS * np.array([imageWidth, imageHeight], dtype=np.float32)
