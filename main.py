@@ -1,4 +1,29 @@
-from take_screenshot import capture_image
+from drive_controller import DriveController
+from photo_controller import PhotoController
+from get_data import BeamNGData
+
+dataController = BeamNGData()
+
+driveController = DriveController(
+    updateRate=60
+)
+
+photoController = PhotoController(
+    driveController,
+    updateRate=20
+)
+
+
+# Start the drive controller first so it is ready
+# when the first trajectory is published.
+
+dataController.start()
+driveController.start()
+photoController.start()
+
+
+
+"""from take_screenshot import capture_image
 from get_data import BeamNGData
 from create_homo_matrix import Matrixes
 from pprint import pprint
@@ -34,11 +59,11 @@ def main():
 
 
 
-        """success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_WARPED/" + str(counter) + ".png", new)
+        success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_WARPED/" + str(counter) + ".png", new)
         success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_GRAY/" + str(counter) + ".png", image)
         print("SAVED")
-        counter += 1"""
+        counter += 1
 
         time.sleep(1.5)
 
-main()
+main()"""

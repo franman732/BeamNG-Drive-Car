@@ -1,5 +1,5 @@
 import numpy as np
-from main import DESIREDRESOLUTION
+from main import METERS_PER_PIXEL
 
 WHEELBASE = 2.65               # [m] Distance between front and rear axles (L) This is hardcoded for the Civetta Scintilla GTs Spyder
 MAX_STEERING_ANGLE = 0.5688      # [rad] Max front-wheel steering angle (~24 deg) This is also hardcoded
@@ -44,7 +44,7 @@ def build_linear_velocity_profile(interpolatedPath, curvature, startSpeed=0.0, e
     curvature = np.asarray(curvature, dtype=float)
 
     # Calculate distance between consecutive points in meters
-    distances = np.linalg.norm(np.diff(pos, axis=0), axis=1) * DESIREDRESOLUTION
+    distances = np.linalg.norm(np.diff(pos, axis=0), axis=1) * METERS_PER_PIXEL
 
     # Calculate maximum velocity allowed by curvature
     curvatureVelocity = np.sqrt(

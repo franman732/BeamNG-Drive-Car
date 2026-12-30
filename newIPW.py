@@ -27,28 +27,189 @@ GRID_OUTPUT_CORNERS = np.array([
 dilationKernel = np.ones((185, 185), np.uint8)
 morphologyKernel = np.ones((65, 65), np.uint8)
 distanceKernel = 5
+def clear_point(image, point, radius):
 
-class occupancyGrid():
+    height, width = image.shape[:2]
+
+    x = int(point[0])
+    y = int(point[1])
+
+    if not (0 <= x < width and 0 <= y < height):
+        raise ValueError("Point is outside the occupancy grid.")
+
+    # Make the area around the start/end point traversable.
+    cv2.circle(
+        image,
+        (x, y),
+        int(radius),
+        0,
+        -1
+    )
+
+
+class occupancyGrid:
+
     def __init__(self):
+
         self.occupancyGrid = None
         self.distanceGrid = None
         self.path = None
-        self.carValues = (0, 0, 0, None) # World pos, then angle (x, y, theta). The angle measured is yaw
+
+        # World position, yaw, and global velocity.
+        self.carValues = (0, 0, 0, None)
+
         self.endPoint = None
 
-    def updateData(self, image):
-        height, width = image.shape
-        
-        carVals = get_car_data()
-        self.carValues = (carVals.carPos[0], carVals.carPos[1], carVals.carRot[2], carVals.carVel)
-        self.occupancyGrid = create_occupancy_grid(image, width, height)
-        self.distanceGrid = create_distance_grid(self.occupancyGrid) 
-        self.endPoint = find_end_point(self.occupancyGrid)
-        waypoints = create_path(self.occupancyGrid, START_POINT, self.endPoint, self.distanceGrid)
-        self.path = interpolate(waypoints, self.occupancyGrid)
+    def updateData(self, image, carValues=None):
 
-        clear_point(self.occupancyGrid, START_POINT, 5)
-        clear_point(self.occupancyGrid, self.endPoint, 5)
+        """
+        Build a complete trajectory package from a processed image.
+
+        carValues is an optional capture-time snapshot:
+            (worldX, worldY, yaw, globalVelocity)
+        """
+
+        image = np.asarray(image)
+
+        if image.ndim != 2:
+            raise ValueError(
+                "Processed image must be a single-channel binary image."
+            )
+
+        height, width = image.shape
+
+        # --------------------------------------------------
+        # 1. GET CAPTURE-TIME VEHICLE DATA
+        # --------------------------------------------------
+
+        if carValues is None:
+
+            carData = get_car_data()
+
+            if carData is None:
+                raise ValueError("Vehicle telemetry is unavailable.")
+
+            carValues = (
+                carData.carPos[0],
+                carData.carPos[1],
+                carData.carRot[2],
+                carData.carVel
+            )
+
+        carVelocity = np.asarray(
+            carValues[3],
+            dtype=float
+        ).copy()
+
+        if carVelocity.ndim != 1 or len(carVelocity) < 2:
+            raise ValueError("Invalid vehicle velocity data.")
+
+        capturedCarValues = (
+            float(carValues[0]),
+            float(carValues[1]),
+            float(carValues[2]),
+            carVelocity
+        )
+
+        if not (
+            np.all(np.isfinite(capturedCarValues[:3]))
+            and np.all(np.isfinite(carVelocity))
+        ):
+            raise ValueError("Vehicle snapshot contains invalid values.")
+
+        # --------------------------------------------------
+        # 2. CREATE OCCUPANCY GRID
+        # --------------------------------------------------
+
+        occupancy = create_occupancy_grid(
+            image,
+            width,
+            height
+        )
+
+        # --------------------------------------------------
+        # 3. FIND THE ENDPOINT
+        # --------------------------------------------------
+
+        endPoint = find_end_point(occupancy)
+
+        if endPoint is None:
+            raise ValueError("Could not find an endpoint.")
+
+        # Clear the start and endpoint areas before path planning.
+        clear_point(occupancy, START_POINT, 5)
+        clear_point(occupancy, endPoint, 5)
+
+        # --------------------------------------------------
+        # 4. CREATE DISTANCE GRID
+        # --------------------------------------------------
+
+        distance = create_distance_grid(occupancy)
+
+        # --------------------------------------------------
+        # 5. RUN A*
+        # --------------------------------------------------
+
+        waypoints = create_path(
+            occupancy,
+            START_POINT,
+            endPoint,
+            distance
+        )
+
+        if waypoints is None or len(waypoints) < 2:
+            raise ValueError("A* did not produce a valid path.")
+
+        # --------------------------------------------------
+        # 6. INTERPOLATE THE PATH
+        # --------------------------------------------------
+
+        finalPath = interpolate(
+            waypoints,
+            occupancy
+        )
+
+        positions, velocities, accelerations = finalPath
+
+        positions = np.asarray(positions, dtype=float)
+        velocities = np.asarray(velocities, dtype=float)
+        accelerations = np.asarray(accelerations, dtype=float)
+
+        if (
+            positions.ndim != 2
+            or positions.shape[1] != 2
+            or len(positions) < 3
+        ):
+            raise ValueError("Interpolated path is invalid.")
+
+        if (
+            velocities.shape != positions.shape
+            or accelerations.shape != positions.shape
+        ):
+            raise ValueError("Interpolated path arrays do not match.")
+
+        if not (
+            np.all(np.isfinite(positions))
+            and np.all(np.isfinite(velocities))
+            and np.all(np.isfinite(accelerations))
+        ):
+            raise ValueError("Interpolated path contains invalid values.")
+
+        # --------------------------------------------------
+        # 7. COMMIT COMPLETE TRAJECTORY DATA
+        # --------------------------------------------------
+
+        # These attributes are assigned only after all processing
+        # has succeeded, so an incomplete object is never published.
+
+        self.occupancyGrid = occupancy
+        self.distanceGrid = distance
+        self.path = finalPath
+
+        self.carValues = capturedCarValues
+        self.endPoint = endPoint
+
+        return self
 
 def inverse_perspective_warp(image, imageWidth, imageHeight):
     src_pts = IMAGE_START_CORNERS * np.array([imageWidth, imageHeight], dtype=np.float32)

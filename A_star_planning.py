@@ -9,6 +9,9 @@ DISTANCES = (1.414, 1, 1.414, 1, 1, 1.414, 1, 1.414)
 TRAVELEDVAL = 1.2
 
 def calcDist(p1, p2):
+    p1 = np.asarray(p1, dtype=float)
+    p2 = np.asarray(p2, dtype=float)
+
     return np.linalg.norm(p2 - p1)
 
 def reconstruct_path(cameFrom, current):
@@ -55,7 +58,7 @@ def A_star(occupancy, start, end, penalty):
             
             if tentativeG < gScoreDict.get(new, float('inf')):
                 cameFromDict[new] = pos
-                gScore[new] = tentativeG
+                gScoreDict[new] = tentativeG
                 newF = tentativeG + calcDist(new, end)
                 heapq.heappush(heap, (newF, new))
 
@@ -81,8 +84,17 @@ def clean_path(path):
     return waypoints
     
 
-def create_path(occupancy, start, end, penalty): # Outputs a list of A* waypoints
-    uncleanedPath = A_star(occupancy, start, end, penalty)
+def create_path(occupancy, start, end, penalty):
+    uncleanedPath = A_star(
+        occupancy,
+        start,
+        end,
+        penalty
+    )
+
+    if uncleanedPath is None:
+        return None
+
     cleanedPath = clean_path(uncleanedPath)
 
     return cleanedPath

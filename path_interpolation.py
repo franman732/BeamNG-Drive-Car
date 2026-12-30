@@ -1,10 +1,10 @@
 import numpy as np
 from dataclasses import dataclass
 from typing import List, Tuple, Callable, Optional
-from drive_controller import DESIREDRESOLUTION 
+from drive_controller import METERS_PER_PIXEL 
 
 STEP_SIZE = 0.07               # [m] Constant spatial distance between trajectory points
-MIN_WAYPOINT_DIST = 0.15 / DESIREDRESOLUTION      # [m] Minimum spacing when pruning raw A* grid points
+MIN_WAYPOINT_DIST = 0.15 / METERS_PER_PIXEL      # [m] Minimum spacing when pruning raw A* grid points
 
 def build_two_point_spline(
     p0: np.ndarray,

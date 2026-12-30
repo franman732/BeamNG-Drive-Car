@@ -134,7 +134,7 @@ def post_process_HSV(final_HSV):
     for i in range(1, num_labels):  # Skip background (label 0)
         area = stats[i, cv2.CC_STAT_AREA]
 
-        if area >= MIN_SIZE_GRAY:
+        if area >= MIN_SIZE_HSV:
             finalLowerHSV[labels == i] = 255
 
     final_HSV[yThreshold:, :] = finalLowerHSV
@@ -142,8 +142,13 @@ def post_process_HSV(final_HSV):
     return final_HSV
 
 
-def capture_image():
-    originalImage = take_screenshot()
+DEBUG_CAPTURE = False
+
+
+def process_image(originalImage):
+
+    if originalImage is None:
+        raise ValueError("Screenshot is empty.")
 
     finalImage = np.zeros_like(originalImage)
 
@@ -154,15 +159,30 @@ def capture_image():
     vSum = calc_Vsum(HSV, finalMask)
 
     if vSum >= 180000000:
-        print("GRAY")
+
+        if DEBUG_CAPTURE:
+            print("GRAY")
+
         filteredGray = filter_gray(gray, finalMask)
         finalImage = post_process_gray(filteredGray)
+
     else:
-        print("HSV")
+
+        if DEBUG_CAPTURE:
+            print("HSV")
+
         filteredHSV = filter_HSV(HSV, finalMask)
         finalImage = post_process_HSV(filteredHSV)
 
     return finalImage
+
+
+def capture_image():
+
+    originalImage = take_screenshot()
+
+    return process_image(originalImage)
+
 
         
         #success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_FINAL/" + str(counter) + ".png", finalImage)
