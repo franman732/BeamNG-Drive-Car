@@ -7,6 +7,7 @@ from create_velocity_profiles import (
     MAX_VELOCITY
 )
 from main import START_POINT
+from pid_controller import PIDController, BeamNGCommandSender
 
 import numpy as np
 import threading
@@ -76,6 +77,19 @@ class DriveController:
 
         # Vehicle speed at trajectory capture
         self.carSpeed = 0.0
+
+        # PID controller and BeamNG communication
+        self.pidController = PIDController(
+            speedKp=1.0,
+            speedKi=0.0,
+            speedKd=0.0,
+            steeringSign=1.0
+        )
+
+        self.commandSender = BeamNGCommandSender(
+            host="127.0.0.1",
+            port=4445
+        )
 
     # --------------------------------------------------
     # TRAJECTORY INPUT
@@ -657,7 +671,7 @@ class DriveController:
     # CONTROLLER OUTPUT
     # --------------------------------------------------
 
-    def _calculateControllerOutput(self, currentCarData):
+    def _calculateControllerOutput(self, currentCarData, dt):
 
         """
         Calculate steering and velocity targets using the
@@ -798,19 +812,21 @@ class DriveController:
         )
 
         # --------------------------------------------------
-        # 8. STORE CONTROLLER OUTPUTS
+        # 8. CALCULATE ACTUATOR COMMANDS
         # --------------------------------------------------
 
-        with self.outputLock:
+        controls = self.pidController.update(
+            targetSteering,
+            targetVelocity,
+            currentVelocity,
+            dt
+        )
 
-            self.targetSteering = float(targetSteering)
-            self.targetVelocity = float(targetVelocity)
-            self.currentCurvature = float(currentCurvature)
-            self.currentVelocity = float(currentVelocity)
+        # Send commands directly to BeamNG.
+
+        self.commandSender.send(controls)
 
     def _setSafeOutputs(self):
-
-        """Set outputs to neutral values."""
 
         with self.outputLock:
 
@@ -818,6 +834,8 @@ class DriveController:
             self.targetVelocity = 0.0
             self.currentVelocity = 0.0
             self.currentCurvature = 0.0
+
+        self.commandSender.sendSafeStop()
 
     def getControllerOutput(self):
 
@@ -870,6 +888,7 @@ class DriveController:
         """Persistent controller thread running at the configured rate."""
 
         nextUpdate = time.perf_counter()
+        lastControlTime = time.perf_counter()
 
         while self.running and not self.stopEvent.is_set():
 
@@ -890,6 +909,9 @@ class DriveController:
                 if newData is not None:
 
                     try:
+
+                        self.pidController.reset()
+                        lastControlTime = time.perf_counter()
 
                         self._buildTrajectory(
                             newData,
@@ -917,8 +939,16 @@ class DriveController:
 
                     if currentCarData is not None:
 
+                        currentTime = time.perf_counter()
+                        dt = currentTime - lastControlTime
+                        lastControlTime = currentTime
+
+                        dt = max(dt, 1e-4)
+                        dt = min(dt, 0.1)
+
                         self._calculateControllerOutput(
-                            currentCarData
+                            currentCarData,
+                            dt
                         )
 
                     else:
