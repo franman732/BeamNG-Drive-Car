@@ -1,7 +1,7 @@
 import numpy as np
 from dataclasses import dataclass
 from typing import List, Tuple, Callable, Optional
-from drive_controller import METERS_PER_PIXEL 
+from constants import METERS_PER_PIXEL 
 
 STEP_SIZE = 0.07               # [m] Constant spatial distance between trajectory points
 MIN_WAYPOINT_DIST = 0.15 / METERS_PER_PIXEL      # [m] Minimum spacing when pruning raw A* grid points
@@ -208,7 +208,7 @@ def resample_constant_arc_length(path):
     if totalDistance <= 1e-6:
         raise ValueError("Interpolated path has zero length.")
 
-    stepSizePixels = STEP_SIZE / DESIREDRESOLUTION
+    stepSizePixels = STEP_SIZE / METERS_PER_PIXEL
 
     sTarget = np.arange(
         0.0,

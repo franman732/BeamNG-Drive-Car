@@ -110,6 +110,7 @@ class BeamNGData:
         return G
 
     def start(self) -> None:
+        print("BEAMNGDATA!")
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
@@ -117,6 +118,7 @@ class BeamNGData:
         self._thread.start()
 
     def stop(self) -> None:
+        print("STOP BEAMNGDATA")
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
@@ -126,6 +128,8 @@ class BeamNGData:
         while not self._stop_event.is_set():
             try:
                 packet, address = self.sock.recvfrom(1024)
+
+                print("PACKET ACCEPTED!")
             except socket.timeout:
                 continue
             except OSError:
@@ -133,6 +137,7 @@ class BeamNGData:
 
             updated = False
             if len(packet) == self.CAR_PACKET_SIZE:
+                print("CAR PACKET FOUND!")
                 unpacked = struct.unpack(self.CAR_STRUCT_FORMAT, packet)
                 header = unpacked[0].decode("ascii", errors="ignore")
                 if header == "BNG1":
@@ -209,7 +214,6 @@ class BeamNGData:
 
             self.calculatedUp = Q[:, 2]
 
-
 # Shared module-level instance and standalone accessor functions
 beamng_data = BeamNGData()
 
@@ -220,5 +224,7 @@ def get_camera_data() -> cameraData | None:
 
 
 def get_car_data() -> carData | None:
+    print("CAR DATA REQUESTED!")
+    
     with beamng_data._lock:
         return beamng_data._car_snapshot

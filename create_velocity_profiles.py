@@ -1,12 +1,13 @@
 import numpy as np
-from main import METERS_PER_PIXEL
-
-WHEELBASE = 2.65               # [m] Distance between front and rear axles (L) This is hardcoded for the Civetta Scintilla GTs Spyder
-MAX_STEERING_ANGLE = 0.5688      # [rad] Max front-wheel steering angle (~24 deg) This is also hardcoded
-MAX_VELOCITY = 5.0             # [m/s] Top straight-line speed
-MAX_LAT_ACCEL = 2.0            # [m/s^2] Max lateral acceleration before tire slip
-MAX_LONG_ACCEL = 1.5           # [m/s^2] Max forward acceleration
-MAX_LONG_DECEL = 2.0           # [m/s^2] Max braking deceleration
+from constants import (
+    METERS_PER_PIXEL,
+    MAX_STEERING_ANGLE,
+    MAX_LONG_ACCEL,
+    MAX_LONG_DECEL,
+    WHEELBASE,
+    MAX_VELOCITY,
+    MAX_LAT_ACCEL
+)
 
 def calculate_curvature(interpolatedPath):
     pos, vel, acc = interpolatedPath

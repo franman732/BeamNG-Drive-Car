@@ -1,8 +1,7 @@
-
 import socket
 import math
 
-from create_velocity_profiles import (
+from constants import (
     MAX_STEERING_ANGLE,
     MAX_LONG_ACCEL,
     MAX_LONG_DECEL

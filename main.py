@@ -1,9 +1,10 @@
+from get_data import beamng_data
 from drive_controller import DriveController
 from photo_controller import PhotoController
-from get_data import BeamNGData
 
-dataController = BeamNGData()
+import time
 
+# Initialize controllers
 driveController = DriveController(
     updateRate=60
 )
@@ -13,14 +14,20 @@ photoController = PhotoController(
     updateRate=20
 )
 
-
-# Start the drive controller first so it is ready
-# when the first trajectory is published.
-
-dataController.start()
+# Start controllers
 driveController.start()
 photoController.start()
 
+try:
+    while True:
+        time.sleep(1)
+
+except KeyboardInterrupt:
+    print("Shutting down controllers...")
+
+    photoController.stop()
+    driveController.stop()
+    beamng_data.stop()
 
 
 """from take_screenshot import capture_image

@@ -1,8 +1,7 @@
 import numpy as np
 import cv2
-from dataclasses import dataclass
 from get_data import get_car_data
-from main import START_POINT
+from constants import START_POINT
 from locate_end_point import find_end_point
 from path_interpolation import interpolate
 from A_star_planning import create_path

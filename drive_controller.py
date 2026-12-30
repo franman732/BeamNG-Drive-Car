@@ -1,12 +1,12 @@
-
 from get_data import get_car_data
-from create_velocity_profiles import (
-    build_linear_velocity_profile,
+from create_velocity_profiles import build_linear_velocity_profile
+from constants import (
+    METERS_PER_PIXEL,
     WHEELBASE,
     MAX_STEERING_ANGLE,
-    MAX_VELOCITY
-)
-from main import START_POINT
+    MAX_VELOCITY,
+    START_POINT
+    )
 from pid_controller import PIDController, BeamNGCommandSender
 
 import numpy as np
@@ -24,11 +24,7 @@ LOOKAHEAD_GAIN = 0.15
 MIN_LOOKAHEAD = 0.35
 MAX_LOOKAHEAD = 1.0
 
-METERS_PER_PIXEL = 0.05
-
-
 class DriveController:
-
     def __init__(self, updateRate=60):
 
         if updateRate <= 0:
@@ -139,7 +135,7 @@ class DriveController:
         return (angle + np.pi) % (2.0 * np.pi) - np.pi
 
     def start(self):
-
+        print("DRIVECONTROLLER!")
         """Start the persistent drive controller thread."""
 
         if self.thread is not None and self.thread.is_alive():

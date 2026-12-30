@@ -1,4 +1,3 @@
-
 from take_screenshot import take_screenshot, process_image
 from get_data import get_car_data
 
@@ -60,7 +59,7 @@ class PhotoController:
     # --------------------------------------------------
 
     def start(self):
-
+        print("PHOTOCONTROLLER!")
         """Start the persistent photo-processing thread."""
 
         if self.thread is not None and self.thread.is_alive():
