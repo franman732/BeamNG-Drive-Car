@@ -137,7 +137,6 @@ class BeamNGData:
 
             updated = False
             if len(packet) == self.CAR_PACKET_SIZE:
-                print("CAR PACKET FOUND!")
                 unpacked = struct.unpack(self.CAR_STRUCT_FORMAT, packet)
                 header = unpacked[0].decode("ascii", errors="ignore")
                 if header == "BNG1":
@@ -150,6 +149,7 @@ class BeamNGData:
                 unpacked = struct.unpack(self.CAMERA_STRUCT_FORMAT, packet)
                 header = unpacked[0].decode("ascii", errors="ignore")
                 if header == "BNG1":
+                    print("CAMERA PACKET!!")
                     with self._lock:
                         self.currentCameraPacket = unpacked
                         self._update_locked()
@@ -161,7 +161,7 @@ class BeamNGData:
     def _update_locked(self) -> None:
         if (self.currentCarPacket is None) or (self.currentCameraPacket is None):
             return
-
+        print("CAR PACKET FOUND!")
         (
             carX, carY, carZ,
             velX, velY, velZ,
@@ -185,6 +185,7 @@ class BeamNGData:
         self.carRot = np.array([roll, pitch, yaw], dtype=np.float64)
         self.measuredUp = np.array([upX, upY, upZ], dtype=np.float64)
         self.normMeasuredUp = self.measuredUp / np.linalg.norm(self.measuredUp)
+        print("CAR JPACKET: ", self.carPos)
 
         self.formatData()
 
