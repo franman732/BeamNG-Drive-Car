@@ -26,7 +26,7 @@ class carData:
     carPos: np.ndarray
     carRot: np.ndarray
     carVel: np.ndarray
-    calculatedUp: np.ndarray | None
+    #calculatedUp: np.ndarray | None
 
 class BeamNGData:
     def __init__(self, host: str = "127.0.0.1", port: int = 4444, auto_start: bool = True):
@@ -145,21 +145,11 @@ class BeamNGData:
                         self._update_locked()
                     updated = True
 
-            elif len(packet) == self.CAMERA_PACKET_SIZE:
-                unpacked = struct.unpack(self.CAMERA_STRUCT_FORMAT, packet)
-                header = unpacked[0].decode("ascii", errors="ignore")
-                if header == "BNG1":
-                    print("CAMERA PACKET!!")
-                    with self._lock:
-                        self.currentCameraPacket = unpacked
-                        self._update_locked()
-                    updated = True
-
             if not updated:
                 continue
 
     def _update_locked(self) -> None:
-        if (self.currentCarPacket is None) or (self.currentCameraPacket is None):
+        if self.currentCarPacket is None:
             return
         print("CAR PACKET FOUND!")
         (
@@ -172,34 +162,19 @@ class BeamNGData:
             rollAcc, pitchAcc, yawAcc
         ) = self.currentCarPacket[1:]
 
-        (
-            camX, camY, camZ,
-            camYaw, camPitch, camRoll
-        ) = self.currentCameraPacket[1:]
-
         self.carPos = np.array([carX, carY, carZ], dtype=np.float64)
         self.carVel = np.array([velX, velY], dtype=np.float64)
-        self.camPos = np.array([camX, camY, camZ], dtype=np.float64)
-        self.camWorldPos = self.camPos.copy()
-        self.camRot = np.array([camRoll, camPitch, camYaw], dtype=np.float64)
         self.carRot = np.array([roll, pitch, yaw], dtype=np.float64)
         self.measuredUp = np.array([upX, upY, upZ], dtype=np.float64)
         self.normMeasuredUp = self.measuredUp / np.linalg.norm(self.measuredUp)
         print("CAR JPACKET: ", self.carPos)
 
-        self.formatData()
+        #self.formatData()
 
-        self._camera_snapshot = cameraData(
-            camPos=_readonly_copy(self.camPos),
-            camWorldPos=_readonly_copy(self.camWorldPos),
-            camRot=_readonly_copy(self.camRot),
-            measuredUp=_readonly_copy(self.measuredUp),
-        )
         self._car_snapshot = carData(
             carPos=_readonly_copy(self.carPos),
             carRot=_readonly_copy(self.carRot),
-            carVel=_readonly_copy(self.carVel),
-            calculatedUp=_readonly_copy(self.calculatedUp),
+            carVel=_readonly_copy(self.carVel)
         )
 
     def formatData(self) -> None:
@@ -226,6 +201,7 @@ def get_camera_data() -> cameraData | None:
 
 def get_car_data() -> carData | None:
     print("CAR DATA REQUESTED!")
+    print("DATA: ", beamng_data._car_snapshot)
     
     with beamng_data._lock:
         return beamng_data._car_snapshot
