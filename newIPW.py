@@ -157,6 +157,8 @@ class occupancyGrid:
         )
 
         if waypoints is None or len(waypoints) < 2:
+            print("WAYPOINTS: ", waypoints)
+            success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_ERRORS/" + "A invalid path" + ".png", occupancy)
             raise ValueError("A* did not produce a valid path.")
 
         # --------------------------------------------------

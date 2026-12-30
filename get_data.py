@@ -110,7 +110,7 @@ class BeamNGData:
         return G
 
     def start(self) -> None:
-        print("BEAMNGDATA!")
+        #print("BEAMNGDATA!")
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
@@ -118,7 +118,7 @@ class BeamNGData:
         self._thread.start()
 
     def stop(self) -> None:
-        print("STOP BEAMNGDATA")
+        #print("STOP BEAMNGDATA")
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
@@ -129,7 +129,7 @@ class BeamNGData:
             try:
                 packet, address = self.sock.recvfrom(1024)
 
-                print("PACKET ACCEPTED!")
+                #print("PACKET ACCEPTED!")
             except socket.timeout:
                 continue
             except OSError:
@@ -151,7 +151,7 @@ class BeamNGData:
     def _update_locked(self) -> None:
         if self.currentCarPacket is None:
             return
-        print("CAR PACKET FOUND!")
+        #print("CAR PACKET FOUND!")
         (
             carX, carY, carZ,
             velX, velY, velZ,
@@ -167,7 +167,7 @@ class BeamNGData:
         self.carRot = np.array([roll, pitch, yaw], dtype=np.float64)
         self.measuredUp = np.array([upX, upY, upZ], dtype=np.float64)
         self.normMeasuredUp = self.measuredUp / np.linalg.norm(self.measuredUp)
-        print("CAR JPACKET: ", self.carPos)
+        #print("CAR JPACKET: ", self.carPos)
 
         #self.formatData()
 
@@ -200,8 +200,8 @@ def get_camera_data() -> cameraData | None:
 
 
 def get_car_data() -> carData | None:
-    print("CAR DATA REQUESTED!")
-    print("DATA: ", beamng_data._car_snapshot)
+    #print("CAR DATA REQUESTED!")
+    #print("DATA: ", beamng_data._car_snapshot)
     
     with beamng_data._lock:
         return beamng_data._car_snapshot

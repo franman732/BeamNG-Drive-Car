@@ -66,11 +66,11 @@ def main():
 
 
 
-        success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_WARPED/" + str(counter) + ".png", new)
+        success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_ERRORS/" + str(counter) + ".png", new)
         success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_GRAY/" + str(counter) + ".png", image)
         print("SAVED")
         counter += 1
 
-        time.sleep(1.5)
+        time.sleep(1.5) 
 
 main()"""

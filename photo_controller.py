@@ -4,6 +4,7 @@ from get_data import get_car_data
 import numpy as np
 import threading
 import time
+import pprint
 
 
 class PhotoController:
@@ -182,7 +183,6 @@ class PhotoController:
         # Import locally because newIPW imports START_POINT
         # from main.py. This avoids importing it prematurely
         # while main.py may still be initializing.
-
         from newIPW import occupancyGrid
 
         newData = occupancyGrid()
@@ -207,7 +207,9 @@ class PhotoController:
         # DriveController can safely retain it while processing
         # its path on its own thread.
 
+        #print("JUST TESTINGQ:")
         self.driveController.updateTrajectory(newData)
+        #print("CAR VALUES: ", newData.carValues)
 
         with self.metricsLock:
             self.framesPublished += 1

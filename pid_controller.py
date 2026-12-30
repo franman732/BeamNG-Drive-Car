@@ -53,7 +53,7 @@ class PID:
         self.output = 0.0
 
     def update(self, target, measurement, dt):
-
+        #print("TARGET: ", target, "    MEASUREMENT: ", measurement, "      DT: ", dt)
         if dt <= 0.0:
             return self.output
 

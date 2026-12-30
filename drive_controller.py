@@ -106,7 +106,6 @@ class DriveController:
             self.trajectoryVersion += 1
 
     def updateTrajectory(self, newData):
-
         """
         Supply a new trajectory package.
 
@@ -563,6 +562,7 @@ class DriveController:
             startSpeed,
             MAX_VELOCITY
         )
+        print("VELOCITY PROFIEL: ", velocityProfile)
 
         velocityProfile = np.asarray(
             velocityProfile,
@@ -810,6 +810,7 @@ class DriveController:
         # --------------------------------------------------
         # 8. CALCULATE ACTUATOR COMMANDS
         # --------------------------------------------------
+        #print("STEERING: ", targetSteering, "     VELOCITY: ", targetVelocity, "     CURRENT VEL: ", currentVelocity)
 
         controls = self.pidController.update(
             targetSteering,
