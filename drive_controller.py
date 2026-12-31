@@ -18,11 +18,11 @@ import time
 # DRIVE CONTROLLER CONFIGURATION
 # --------------------------------------------------
 
-LOOKAHEAD_DIST = 0.7
-LOOKAHEAD_GAIN = 0.15
+LOOKAHEAD_DIST = 0.8
+LOOKAHEAD_GAIN = 0.3
 
-MIN_LOOKAHEAD = 0.65
-MAX_LOOKAHEAD = 1.5
+MIN_LOOKAHEAD = 0.8
+MAX_LOOKAHEAD = 1.75
 
 class DriveController:
     def __init__(self, updateRate=60):
@@ -76,10 +76,11 @@ class DriveController:
 
         # PID controller and BeamNG communication
         self.pidController = PIDController(
-            speedKp=0.75,
+            speedKp=0.8,
             speedKi=0.0,
-            speedKd=0.0,
-            steeringSign=-1.0
+            speedKd=0.1,
+            steeringSign=-1.0,
+            steeringCommandGain=0.3
         )
 
         self.commandSender = BeamNGCommandSender(

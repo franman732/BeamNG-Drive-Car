@@ -154,7 +154,8 @@ class PIDController:
         speedKp=1.0,
         speedKi=0.0,
         speedKd=0.0,
-        steeringSign=-1.0
+        steeringSign=-1.0,
+        steeringCommandGain=0.5
     ):
 
         # --------------------------------------------------
@@ -179,6 +180,7 @@ class PIDController:
         if steeringSign not in (-1.0, 1.0):
             raise ValueError("Steering sign must be either -1 or 1.")
 
+        self.steeringCommandGain = steeringCommandGain
         self.steeringAngleAtFullInput = MAX_STEERING_ANGLE
         self.steeringSign = steeringSign
 
@@ -206,10 +208,12 @@ class PIDController:
         # BeamNG's normalized steering input.
 
         steering = (
-            targetSteering / self.steeringAngleAtFullInput
+            targetSteering
+            / self.steeringAngleAtFullInput
         )
 
         steering *= self.steeringSign
+        steering *= self.steeringCommandGain
 
         steering = self.clip(
             steering,

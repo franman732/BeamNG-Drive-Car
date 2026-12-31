@@ -11,7 +11,7 @@ driveController = DriveController(
 
 photoController = PhotoController(
     driveController,
-    updateRate=20
+    updateRate=30
 )
 
 # Start controllers
