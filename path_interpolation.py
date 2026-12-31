@@ -6,6 +6,7 @@ from constants import METERS_PER_PIXEL
 STEP_SIZE = 0.07               # [m] Constant spatial distance between trajectory points
 MIN_WAYPOINT_DIST = 0.15 / METERS_PER_PIXEL      # [m] Minimum spacing when pruning raw A* grid points
 
+
 def build_two_point_spline(
     p0: np.ndarray,
     p1: np.ndarray,
@@ -19,31 +20,82 @@ def build_two_point_spline(
     d0 = np.asarray(d0, dtype=float)
     d1 = np.asarray(d1, dtype=float)
 
-    # Chord-length parameterization h = ||p1 - p0||
+    # Chord-length parameterization.
     h = float(np.linalg.norm(p1 - p0))
+
     if h < 1e-9:
+
         t = np.zeros(1)
-        return t, p0[None, :], d0[None, :], np.zeros((1, 2))
 
-    # Scale unit direction vectors by chord length h so parameterization stays well-behaved
-    v0 = h * (d0 / (np.linalg.norm(d0) + 1e-9))
-    v1 = h * (d1 / (np.linalg.norm(d1) + 1e-9))
+        return (
+            t,
+            p0[None, :],
+            np.zeros((1, 2)),
+            np.zeros((1, 2))
+        )
 
-    # Closed-form clamped cubic polynomial coefficients for S(t) = a + b*t + c*t^2 + d*t^3
-    # Satisfies: S(0)=p0, S(h)=p1, S'(0)=v0, S'(h)=v1
+    # Normalize the tangent vectors.
+    # Since t ranges from 0 to h, their magnitudes
+    # should be 1 rather than h.
+
+    chordDirection = (p1 - p0) / h
+
+    norm0 = np.linalg.norm(d0)
+    norm1 = np.linalg.norm(d1)
+
+    v0 = (
+        d0 / norm0
+        if norm0 > 1e-9
+        else chordDirection
+    )
+
+    v1 = (
+        d1 / norm1
+        if norm1 > 1e-9
+        else chordDirection
+    )
+
+    # Cubic polynomial coefficients:
+    # S(t) = a + b*t + c*t^2 + d*t^3
+
     a = p0
     b = v0
-    c = (3.0 * (p1 - p0) / (h ** 2)) - ((2.0 * v0 + v1) / h)
-    d = (-2.0 * (p1 - p0) / (h ** 3)) + ((v0 + v1) / (h ** 2))
 
+    c = (
+        3.0 * (p1 - p0) / (h ** 2)
+        - (2.0 * v0 + v1) / h
+    )
+
+    d = (
+        -2.0 * (p1 - p0) / (h ** 3)
+        + (v0 + v1) / (h ** 2)
+    )
+
+    # Sample the spline.
     t = np.linspace(0.0, h, num_samples)
-    t_col = t[:, None]  # Shape (N, 1) for vectorized 2D evaluation
 
-    pos = a + b * t_col + c * (t_col ** 2) + d * (t_col ** 3)
-    vel = b + 2.0 * c * t_col + 3.0 * d * (t_col ** 2)
-    acc = 2.0 * c + 6.0 * d * t_col
+    t_col = t[:, None]
+
+    pos = (
+        a
+        + b * t_col
+        + c * (t_col ** 2)
+        + d * (t_col ** 3)
+    )
+
+    vel = (
+        b
+        + 2.0 * c * t_col
+        + 3.0 * d * (t_col ** 2)
+    )
+
+    acc = (
+        2.0 * c
+        + 6.0 * d * t_col
+    )
 
     return t, pos, vel, acc
+
 
 def prune_astar_waypoints(waypoints):
     pts = np.asarray(waypoints, dtype=float)
@@ -71,24 +123,63 @@ def compute_segment_direction(p_start: np.ndarray, p_end: np.ndarray) -> np.ndar
     length = np.linalg.norm(diff) + 1e-9
     return diff / length
 
+
 def compute_waypoint_tangents(
     waypoints: np.ndarray,
-    d_0: Tuple[float, float],  # Desired starting heading / current heading / 0 most likely
-    d_n: Tuple[float, float]   # Desired ending heading.
+    d_0: Tuple[float, float],
+    d_n: Tuple[float, float]
 ) -> np.ndarray:
-    """
-    Computes continuous tangent directions at every interior waypoint using Catmull-Rom /
-    chord-weighted finite differences, while clamping the first and last derivatives to d_0 and d_n.
-    """
+
+    waypoints = np.asarray(
+        waypoints,
+        dtype=float
+    )
+
     n = len(waypoints)
-    tangents = np.zeros_like(waypoints, dtype=float)
+
+    if n < 2:
+        raise ValueError("At least two waypoints are required.")
+
+    tangents = np.zeros_like(
+        waypoints,
+        dtype=float
+    )
+
     tangents[0] = np.asarray(d_0, dtype=float)
     tangents[-1] = np.asarray(d_n, dtype=float)
 
     for i in range(1, n - 1):
-        dir_prev = compute_segment_direction(waypoints[i - 1], waypoints[i])
-        dir_next = compute_segment_direction(waypoints[i], waypoints[i + 1])
-        tangents[i] = dir_prev + dir_next
+
+        # Calculate actual displacement vectors.
+        # Unlike normalized directions, these retain
+        # the relative lengths of both segments.
+
+        incoming = (
+            waypoints[i] - waypoints[i - 1]
+        )
+
+        outgoing = (
+            waypoints[i + 1] - waypoints[i]
+        )
+
+        tangent = incoming + outgoing
+
+        magnitude = np.linalg.norm(tangent)
+
+        if magnitude < 1e-9:
+
+            # Handle an approximately 180-degree reversal.
+
+            tangent = outgoing
+            magnitude = np.linalg.norm(tangent)
+
+        if magnitude < 1e-9:
+
+            raise ValueError(
+                "Could not calculate waypoint tangent."
+            )
+
+        tangents[i] = tangent / magnitude
 
     return tangents
 

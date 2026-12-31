@@ -281,29 +281,50 @@ class DriveController:
     # --------------------------------------------------
 
     @staticmethod
-    def find_closest_point(interpolatedPoints, currentPos):
+    def find_closest_point(
+        interpolatedPoints,
+        currentPos,
+        previousIndex=0,
+        searchAhead=30,
+        backwardAllowance=2
+    ):
 
         currentPos = np.asarray(currentPos, dtype=float)
 
         if len(interpolatedPoints) == 0:
             raise ValueError("Interpolated path cannot be empty.")
 
+        # Only search near the previous path position.
+        startIndex = max(
+            0,
+            previousIndex - backwardAllowance
+        )
+
+        endIndex = min(
+            len(interpolatedPoints),
+            previousIndex + searchAhead + 1
+        )
+
+        localPath = interpolatedPoints[startIndex:endIndex]
+
         distances = np.linalg.norm(
-            interpolatedPoints - currentPos,
+            localPath - currentPos,
             axis=1
         )
 
-        closestIndex = int(np.argmin(distances))
+        localClosestIndex = int(np.argmin(distances))
+
+        closestIndex = startIndex + localClosestIndex
 
         return (
             closestIndex,
             interpolatedPoints[closestIndex],
-            distances[closestIndex]
+            distances[localClosestIndex]
         )
 
     @staticmethod
     def calculatePurePursuit(targetLocal):
-
+        print("TARGET: ", targetLocal)
         forward = targetLocal[0]
         left = targetLocal[1]
 
@@ -320,6 +341,8 @@ class DriveController:
             WHEELBASE * curvature
         )
 
+        print("STEERING ANGLE CALCULATED: ", steeringAngle)
+
         steeringAngle = np.clip(
             steeringAngle,
             -MAX_STEERING_ANGLE,
@@ -328,6 +351,7 @@ class DriveController:
 
         return steeringAngle, curvature
 
+    
     @staticmethod
     def getVelocityTarget(
         velocityProfile,
@@ -335,10 +359,34 @@ class DriveController:
         closestIndex
     ):
 
+        # Find the distance between the first two path samples.
+        # Your interpolated path normally uses 0.07m spacing.
+
+        previewDistance = (
+            cumulativeDistances[1]
+            - cumulativeDistances[0]
+        )
+
+        # Look one path sample ahead of the current position.
+
+        targetDistance = (
+            cumulativeDistances[closestIndex]
+            + previewDistance
+        )
+
+        # Interpolate the velocity profile at that distance.
+
+        velocityTarget = np.interp(
+            targetDistance,
+            cumulativeDistances,
+            velocityProfile
+        )
+
         return min(
-            velocityProfile[closestIndex],
+            velocityTarget,
             MAX_VELOCITY
         )
+
 
     # --------------------------------------------------
     # PATH PROCESSING
@@ -523,6 +571,17 @@ class DriveController:
 
         curvature = self.calculatePathCurvature(positions)
 
+        maxCurvature = np.tan(MAX_STEERING_ANGLE) / WHEELBASE
+        print("MAX ALLOWED CURVATURE:", maxCurvature)
+
+        print("FIRST 20 PATH CURVATURES:")
+        print(np.round(curvature[:20], 3))
+
+        print(
+            "MAX INITIAL PATH CURVATURE:",
+            np.max(np.abs(curvature[:20]))
+        )
+
         # --------------------------------------------------
         # 3. CALCULATE CAPTURE-TIME LONGITUDINAL VELOCITY
         # --------------------------------------------------
@@ -555,6 +614,8 @@ class DriveController:
         # The endpoint is the end of the current planning
         # horizon, not necessarily a location where the car
         # should stop.
+
+        #print("FINAL PATH: ", finalPath, "      curavture:", curvature, "    startSpeed: ", startSpeed)
 
         velocityProfile = build_linear_velocity_profile(
             finalPath,
@@ -743,7 +804,8 @@ class DriveController:
         closestIndex, closestPoint, closestDistance = (
             self.find_closest_point(
                 self.pathPositions,
-                self.carOccPos
+                self.carOccPos,
+                self.trajectoryProgress
             )
         )
 
@@ -790,6 +852,8 @@ class DriveController:
         targetLocalMeters = (
             targetLocalPixels * METERS_PER_PIXEL
         )
+
+        #print(np.round(self.pathPositions[:25], 3))
 
         targetSteering, currentCurvature = (
             self.calculatePurePursuit(

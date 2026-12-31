@@ -282,10 +282,11 @@ class BeamNGCommandSender:
         )
 
     def send(self, controls):
-
         steering = controls["steering"]
         throttle = controls["throttle"]
         brake = controls["brake"]
+
+        print("STEERING: ", steering, "   THROTTLE: ", throttle, "    BRAKE: ", brake)
 
         # Keep every command within BeamNG's input ranges.
 

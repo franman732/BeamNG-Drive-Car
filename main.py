@@ -30,6 +30,10 @@ except KeyboardInterrupt:
     beamng_data.stop()
 
 
+# extensions.load('auto_receiver')
+
+
+
 """from take_screenshot import capture_image
 from get_data import BeamNGData
 from create_homo_matrix import Matrixes

@@ -23,9 +23,10 @@ GRID_OUTPUT_CORNERS = np.array([
     (400, targetHeight)   # Bottom-Right
 ], dtype=np.float32)
 
-dilationKernel = np.ones((185, 185), np.uint8)
+dilationKernel = np.ones((46, 46), np.uint8)
 morphologyKernel = np.ones((65, 65), np.uint8)
 distanceKernel = 5
+
 def clear_point(image, point, radius):
 
     height, width = image.shape[:2]
@@ -156,8 +157,13 @@ class occupancyGrid:
             distance
         )
 
+        print("START POINT:", START_POINT)
+        print("END POINT:", endPoint)
+
+        print("RAW A* WAYPOINTS:")
+        print(np.asarray(waypoints))
+
         if waypoints is None or len(waypoints) < 2:
-            print("WAYPOINTS: ", waypoints)
             success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_ERRORS/" + "A invalid path" + ".png", occupancy)
             raise ValueError("A* did not produce a valid path.")
 
