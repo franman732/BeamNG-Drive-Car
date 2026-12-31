@@ -78,8 +78,8 @@ class DriveController:
         self.pidController = PIDController(
             speedKp=1.0,
             speedKi=0.0,
-            speedKd=0.0,
-            steeringSign=1.0
+            speedKd=1.0,
+            steeringSign=-1.0
         )
 
         self.commandSender = BeamNGCommandSender(
