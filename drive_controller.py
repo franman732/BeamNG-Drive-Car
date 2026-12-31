@@ -1,11 +1,16 @@
 from get_data import get_car_data
-from create_velocity_profiles import build_linear_velocity_profile
+from create_velocity_profiles import (
+    build_linear_velocity_profile,
+    calculate_curvature
+)
 from constants import (
     METERS_PER_PIXEL,
     WHEELBASE,
     MAX_STEERING_ANGLE,
     MAX_VELOCITY,
-    START_POINT
+    START_POINT,
+    MAX_LONG_DECEL,
+    MAX_LONG_ACCEL
     )
 from pid_controller import PIDController, BeamNGCommandSender
 
@@ -77,10 +82,12 @@ class DriveController:
         # PID controller and BeamNG communication
         self.pidController = PIDController(
             speedKp=0.8,
-            speedKi=0.0,
-            speedKd=0.1,
             steeringSign=-1.0,
-            steeringCommandGain=0.3
+            steeringCommandGain=0.3,
+            speedErrorDeadband=0.05,
+            accelerationDeadband=0.05,
+            accelerationFilterTime=0.10,
+            brakingFilterTime=0.04
         )
 
         self.commandSender = BeamNGCommandSender(
@@ -353,6 +360,116 @@ class DriveController:
         return steeringAngle, curvature
 
     
+    
+    @staticmethod
+    def getVelocityTargets(
+        velocityProfile,
+        cumulativeDistances,
+        closestIndex
+    ):
+
+        velocityProfile = np.asarray(
+            velocityProfile,
+            dtype=float
+        )
+
+        cumulativeDistances = np.asarray(
+            cumulativeDistances,
+            dtype=float
+        )
+
+        if velocityProfile.ndim != 1:
+            raise ValueError("Velocity profile must be one-dimensional.")
+
+        if cumulativeDistances.ndim != 1:
+            raise ValueError("Cumulative distances must be one-dimensional.")
+
+        if len(velocityProfile) != len(cumulativeDistances):
+            raise ValueError("Velocity profile and distance dimensions do not match.")
+
+        if len(velocityProfile) == 0:
+            raise ValueError("Velocity profile cannot be empty.")
+
+        closestIndex = int(np.clip(
+            closestIndex,
+            0,
+            len(velocityProfile) - 1
+        ))
+
+        # --------------------------------------------------
+        # 1. CURRENT TARGET VELOCITY
+        # --------------------------------------------------
+
+        # The target velocity corresponds to the current
+        # position along the planned trajectory.
+
+        currentProfileVelocity = float(
+            velocityProfile[closestIndex]
+        )
+
+        targetVelocity = min(
+            currentProfileVelocity,
+            MAX_VELOCITY
+        )
+
+        # --------------------------------------------------
+        # 2. FEEDFORWARD ACCELERATION
+        # --------------------------------------------------
+
+        # Calculate the desired acceleration between the
+        # current path sample and the next path sample.
+
+        nextIndex = closestIndex + 1
+
+        if nextIndex >= len(velocityProfile):
+
+            feedforwardAcceleration = 0.0
+
+        else:
+
+            currentDistance = float(
+                cumulativeDistances[closestIndex]
+            )
+
+            nextDistance = float(
+                cumulativeDistances[nextIndex]
+            )
+
+            segmentDistance = (
+                nextDistance - currentDistance
+            )
+
+            if segmentDistance <= 1e-9:
+
+                raise ValueError(
+                    "Invalid distance between consecutive path samples."
+                )
+
+            nextProfileVelocity = float(
+                velocityProfile[nextIndex]
+            )
+
+            # v_next^2 = v_current^2 + 2*a*ds
+            #
+            # Rearranging gives:
+            # a = (v_next^2 - v_current^2) / (2*ds)
+
+            feedforwardAcceleration = (
+                nextProfileVelocity ** 2
+                - currentProfileVelocity ** 2
+            ) / (2.0 * segmentDistance)
+
+        feedforwardAcceleration = float(np.clip(
+            feedforwardAcceleration,
+            -MAX_LONG_DECEL,
+            MAX_LONG_ACCEL
+        ))
+
+        return (
+            targetVelocity,
+            feedforwardAcceleration
+        )
+
     @staticmethod
     def getVelocityTarget(
         velocityProfile,
@@ -360,33 +477,14 @@ class DriveController:
         closestIndex
     ):
 
-        # Find the distance between the first two path samples.
-        # Your interpolated path normally uses 0.07m spacing.
-
-        previewDistance = (
-            cumulativeDistances[1]
-            - cumulativeDistances[0]
-        )
-
-        # Look one path sample ahead of the current position.
-
-        targetDistance = (
-            cumulativeDistances[closestIndex]
-            + previewDistance
-        )
-
-        # Interpolate the velocity profile at that distance.
-
-        velocityTarget = np.interp(
-            targetDistance,
+        targetVelocity, _ = DriveController.getVelocityTargets(
+            velocityProfile,
             cumulativeDistances,
-            velocityProfile
+            closestIndex
         )
 
-        return min(
-            velocityTarget,
-            MAX_VELOCITY
-        )
+        return targetVelocity
+
 
 
     # --------------------------------------------------
@@ -570,7 +668,12 @@ class DriveController:
         # 2. CALCULATE PATH CURVATURE
         # --------------------------------------------------
 
-        curvature = self.calculatePathCurvature(positions)
+        curvature = calculate_curvature(finalPath)
+
+        # The spline derivatives are expressed in pixels.
+        # Convert curvature from inverse pixels to inverse meters.
+
+        curvature = curvature / METERS_PER_PIXEL
 
         maxCurvature = np.tan(MAX_STEERING_ANGLE) / WHEELBASE
         print("MAX ALLOWED CURVATURE:", maxCurvature)
@@ -862,27 +965,41 @@ class DriveController:
             )
         )
 
+        
         # --------------------------------------------------
-        # 7. VELOCITY TARGET
+        # 7. VELOCITY TARGET + FEEDFORWARD ACCELERATION
         # --------------------------------------------------
 
-        targetVelocity = self.getVelocityTarget(
-            self.forwardVelProfile,
-            self.cumulativeDistances,
-            closestIndex
+        targetVelocity, feedforwardAcceleration = (
+            self.getVelocityTargets(
+                self.forwardVelProfile,
+                self.cumulativeDistances,
+                closestIndex
+            )
         )
 
         # --------------------------------------------------
-        # 8. CALCULATE ACTUATOR COMMANDS
+        # 8. FEEDFORWARD + FEEDBACK CONTROLLER
         # --------------------------------------------------
-        #print("STEERING: ", targetSteering, "     VELOCITY: ", targetVelocity, "     CURRENT VEL: ", currentVelocity)
 
         controls = self.pidController.update(
             targetSteering,
             targetVelocity,
             currentVelocity,
-            dt
+            dt,
+            feedforwardAcceleration=feedforwardAcceleration
         )
+
+        """print(
+            f"PATH INDEX: {closestIndex} | "
+            f"CURRENT VELOCITY: {currentVelocity:.3f} | "
+            f"TARGET VELOCITY: {targetVelocity:.3f} | "
+            f"ERROR: {targetVelocity - currentVelocity:.3f} | "
+            f"FEEDFORWARD: {feedforwardAcceleration:.3f} | "
+            f"ACCEL COMMAND: {self.pidController.accelerationCommand:.3f} | "
+            f"THROTTLE: {controls['throttle']:.3f} | "
+            f"BRAKE: {controls['brake']:.3f}"
+        )"""
 
         # Send commands directly to BeamNG.
 

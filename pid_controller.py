@@ -1,3 +1,4 @@
+
 import socket
 import math
 
@@ -8,167 +9,56 @@ from constants import (
 )
 
 
-class PID:
-
-    def __init__(
-        self,
-        kp,
-        ki,
-        kd,
-        outputMin,
-        outputMax,
-        integralLimit=5.0,
-        derivativeFilter=0.08
-    ):
-
-        self.kp = kp
-        self.ki = ki
-        self.kd = kd
-
-        self.outputMin = outputMin
-        self.outputMax = outputMax
-
-        self.integralLimit = integralLimit
-        self.derivativeFilter = derivativeFilter
-
-        self.integral = 0.0
-        self.previousMeasurement = None
-        self.filteredDerivative = 0.0
-
-        self.output = 0.0
-
-    @staticmethod
-    def clip(value, minimum, maximum):
-
-        return max(
-            minimum,
-            min(value, maximum)
-        )
-
-    def reset(self):
-
-        self.integral = 0.0
-        self.previousMeasurement = None
-        self.filteredDerivative = 0.0
-        self.output = 0.0
-
-    def update(self, target, measurement, dt):
-        #print("TARGET: ", target, "    MEASUREMENT: ", measurement, "      DT: ", dt)
-        if dt <= 0.0:
-            return self.output
-
-        error = target - measurement
-
-        # --------------------------------------------------
-        # 1. CALCULATE DERIVATIVE
-        # --------------------------------------------------
-
-        # Differentiate the measurement rather than the error.
-        # This avoids a derivative kick when the target changes.
-
-        if self.previousMeasurement is None:
-
-            derivative = 0.0
-
-        else:
-
-            derivative = (
-                measurement - self.previousMeasurement
-            ) / dt
-
-        self.previousMeasurement = measurement
-
-        # Apply a low-pass filter to reduce measurement noise.
-
-        if self.derivativeFilter > 0.0:
-
-            alpha = dt / (
-                self.derivativeFilter + dt
-            )
-
-            self.filteredDerivative += (
-                alpha * (
-                    derivative - self.filteredDerivative
-                )
-            )
-
-        else:
-
-            self.filteredDerivative = derivative
-
-        # --------------------------------------------------
-        # 2. CALCULATE CANDIDATE INTEGRAL
-        # --------------------------------------------------
-
-        candidateIntegral = self.clip(
-            self.integral + error * dt,
-            -self.integralLimit,
-            self.integralLimit
-        )
-
-        # --------------------------------------------------
-        # 3. CALCULATE PID OUTPUT
-        # --------------------------------------------------
-
-        candidateOutput = (
-            self.kp * error
-            + self.ki * candidateIntegral
-            - self.kd * self.filteredDerivative
-        )
-
-        # --------------------------------------------------
-        # 4. ANTI-WINDUP
-        # --------------------------------------------------
-
-        # Only integrate when the controller is not saturated,
-        # or when the error is helping it leave saturation.
-
-        saturatedHigh = candidateOutput > self.outputMax
-        saturatedLow = candidateOutput < self.outputMin
-
-        if (
-            not saturatedHigh and not saturatedLow
-            or saturatedHigh and error < 0.0
-            or saturatedLow and error > 0.0
-        ):
-
-            self.integral = candidateIntegral
-
-        # Recalculate with the accepted integral value.
-
-        self.output = self.clip(
-            self.kp * error
-            + self.ki * self.integral
-            - self.kd * self.filteredDerivative,
-            self.outputMin,
-            self.outputMax
-        )
-
-        return self.output
-
-
 class PIDController:
 
     def __init__(
         self,
-        speedKp=1.0,
-        speedKi=0.0,
-        speedKd=0.0,
+        speedKp=0.8,
         steeringSign=-1.0,
-        steeringCommandGain=0.5
+        steeringCommandGain=0.3,
+        speedErrorDeadband=0.05,
+        accelerationDeadband=0.05,
+        accelerationFilterTime=0.10,
+        brakingFilterTime=0.04
     ):
 
         # --------------------------------------------------
-        # LONGITUDINAL PID
+        # LONGITUDINAL FEEDFORWARD + FEEDBACK CONFIGURATION
         # --------------------------------------------------
 
-        self.speedPID = PID(
-            kp=speedKp,
-            ki=speedKi,
-            kd=speedKd,
-            outputMin=-MAX_LONG_DECEL,
-            outputMax=MAX_LONG_ACCEL
-        )
+        if speedKp < 0.0:
+            raise ValueError("Speed feedback gain cannot be negative.")
+
+        if speedErrorDeadband < 0.0:
+            raise ValueError("Speed error deadband cannot be negative.")
+
+        if accelerationDeadband < 0.0:
+            raise ValueError("Acceleration deadband cannot be negative.")
+
+        if accelerationFilterTime < 0.0:
+            raise ValueError("Acceleration filter time cannot be negative.")
+
+        if brakingFilterTime < 0.0:
+            raise ValueError("Braking filter time cannot be negative.")
+
+        if MAX_LONG_ACCEL <= 0.0 or MAX_LONG_DECEL <= 0.0:
+            raise ValueError("Acceleration and deceleration limits must be positive.")
+
+        self.speedKp = speedKp
+
+        self.speedErrorDeadband = speedErrorDeadband
+        self.accelerationDeadband = accelerationDeadband
+
+        self.accelerationFilterTime = accelerationFilterTime
+        self.brakingFilterTime = brakingFilterTime
+
+        # Previous filtered acceleration command.
+
+        self.filteredAcceleration = 0.0
+
+        # Final acceleration command sent to the actuators.
+
+        self.accelerationCommand = 0.0
 
         # --------------------------------------------------
         # STEERING INPUT CONFIGURATION
@@ -192,13 +82,69 @@ class PIDController:
             min(value, maximum)
         )
 
+    # --------------------------------------------------
+    # ACCELERATION COMMAND FILTER
+    # --------------------------------------------------
+
+    def _filterAcceleration(self, requestedAcceleration, dt):
+
+        if dt <= 0.0:
+            return self.filteredAcceleration
+
+        # Respond more quickly when reducing acceleration.
+        # This makes transitions toward braking faster than
+        # transitions toward increased throttle.
+
+        if requestedAcceleration < self.filteredAcceleration:
+
+            filterTime = self.brakingFilterTime
+
+        else:
+
+            filterTime = self.accelerationFilterTime
+
+        if filterTime > 0.0:
+
+            alpha = dt / (filterTime + dt)
+
+        else:
+
+            alpha = 1.0
+
+        self.filteredAcceleration += (
+            alpha * (
+                requestedAcceleration - self.filteredAcceleration
+            )
+        )
+
+        return self.filteredAcceleration
+
+    # --------------------------------------------------
+    # MAIN CONTROLLER
+    # --------------------------------------------------
+
     def update(
         self,
         targetSteering,
         targetVelocity,
         currentVelocity,
-        dt
+        dt,
+        feedforwardAcceleration=0.0
     ):
+
+        values = (
+            targetSteering,
+            targetVelocity,
+            currentVelocity,
+            dt,
+            feedforwardAcceleration
+        )
+
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("Controller received a non-finite input.")
+
+        if dt < 0.0:
+            raise ValueError("Controller timestep cannot be negative.")
 
         # --------------------------------------------------
         # 1. STEERING
@@ -222,30 +168,84 @@ class PIDController:
         )
 
         # --------------------------------------------------
-        # 2. LONGITUDINAL PID
+        # 2. VELOCITY FEEDBACK
         # --------------------------------------------------
 
-        # PID output represents desired acceleration in m/s^2.
+        speedError = (
+            targetVelocity - currentVelocity
+        )
 
-        acceleration = self.speedPID.update(
-            targetVelocity,
-            currentVelocity,
-            dt
+        # Ignore small velocity errors caused by measurement
+        # noise or tiny differences around the target speed.
+
+        if abs(speedError) <= self.speedErrorDeadband:
+
+            feedbackAcceleration = 0.0
+
+        else:
+
+            feedbackAcceleration = (
+                self.speedKp * speedError
+            )
+
+        # --------------------------------------------------
+        # 3. FEEDFORWARD + FEEDBACK
+        # --------------------------------------------------
+
+        requestedAcceleration = (
+            feedforwardAcceleration
+            + feedbackAcceleration
+        )
+
+        # Limit the requested acceleration to the physical
+        # acceleration and deceleration limits.
+
+        requestedAcceleration = self.clip(
+            requestedAcceleration,
+            -MAX_LONG_DECEL,
+            MAX_LONG_ACCEL
         )
 
         # --------------------------------------------------
-        # 3. CONVERT ACCELERATION INTO THROTTLE AND BRAKE
+        # 4. FILTER ACCELERATION COMMAND
         # --------------------------------------------------
 
-        if acceleration >= 0.0:
+        acceleration = self._filterAcceleration(
+            requestedAcceleration,
+            dt
+        )
+
+        # Remove very small acceleration commands. This
+        # provides a neutral region between throttle and brake.
+
+        if abs(acceleration) < self.accelerationDeadband:
+
+            acceleration = 0.0
+
+        self.accelerationCommand = acceleration
+
+        # --------------------------------------------------
+        # 5. CONVERT ACCELERATION INTO THROTTLE AND BRAKE
+        # --------------------------------------------------
+
+        # Positive acceleration produces throttle.
+        # Negative acceleration produces braking.
+        # The two commands are mutually exclusive.
+
+        if acceleration > 0.0:
 
             throttle = acceleration / MAX_LONG_ACCEL
             brake = 0.0
 
-        else:
+        elif acceleration < 0.0:
 
             throttle = 0.0
             brake = -acceleration / MAX_LONG_DECEL
+
+        else:
+
+            throttle = 0.0
+            brake = 0.0
 
         throttle = self.clip(
             throttle,
@@ -265,9 +265,14 @@ class PIDController:
             "brake": brake
         }
 
+    # --------------------------------------------------
+    # RESET
+    # --------------------------------------------------
+
     def reset(self):
 
-        self.speedPID.reset()
+        self.filteredAcceleration = 0.0
+        self.accelerationCommand = 0.0
 
 
 class BeamNGCommandSender:
@@ -286,11 +291,16 @@ class BeamNGCommandSender:
         )
 
     def send(self, controls):
+
         steering = controls["steering"]
         throttle = controls["throttle"]
         brake = controls["brake"]
 
-        print("STEERING: ", steering, "   THROTTLE: ", throttle, "    BRAKE: ", brake)
+        print(
+            "STEERING: ", steering,
+            "   THROTTLE: ", throttle,
+            "    BRAKE: ", brake
+        )
 
         # Keep every command within BeamNG's input ranges.
 

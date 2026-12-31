@@ -82,4 +82,35 @@ def build_linear_velocity_profile(interpolatedPath, curvature, startSpeed=0.0, e
 
         velocityProfile[i] = min(velocityProfile[i], maxVelocity)
 
+    # Identify path sections that exceed the steering limit.
+    invalidCurvature = (
+        np.abs(curvature) > maxCurvature
+    )
+
+    invalidIndices = np.flatnonzero(invalidCurvature)
+
+    zeroVelocityIndices = np.flatnonzero(
+        velocityProfile < 0.05
+    )
+
+    print("\nVELOCITY PROFILE DIAGNOSTICS")
+
+    print("Invalid curvature count:", len(invalidIndices))
+    print("Invalid curvature indices:", invalidIndices[:30])
+
+    print("Near-zero velocity indices:", zeroVelocityIndices[:30])
+
+    if len(invalidIndices) > 0:
+
+        print("Invalid curvature locations:")
+
+        for i in invalidIndices[:15]:
+
+            print(
+                f"Index: {i} | "
+                f"Distance: {distances[:i].sum():.2f} m | "
+                f"Curvature: {curvature[i]:.4f} | "
+                f"Velocity: {velocityProfile[i]:.4f}"
+            )
+
     return velocityProfile
