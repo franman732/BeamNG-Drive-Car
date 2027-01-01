@@ -23,11 +23,11 @@ import time
 # DRIVE CONTROLLER CONFIGURATION
 # --------------------------------------------------
 
-LOOKAHEAD_DIST = 0.8
-LOOKAHEAD_GAIN = 0.3
+LOOKAHEAD_DIST = 1.2
+LOOKAHEAD_GAIN = 0.35
 
-MIN_LOOKAHEAD = 0.8
-MAX_LOOKAHEAD = 1.75
+MIN_LOOKAHEAD = 1.5
+MAX_LOOKAHEAD = 3.0
 
 class DriveController:
     def __init__(self, updateRate=60):
@@ -81,7 +81,7 @@ class DriveController:
 
         # PID controller and BeamNG communication
         self.pidController = PIDController(
-            speedKp=0.8,
+            speedKp=0.5,
             steeringSign=-1.0,
             steeringCommandGain=0.3,
             speedErrorDeadband=0.05,
@@ -1068,6 +1068,7 @@ class DriveController:
 
         nextUpdate = time.perf_counter()
         lastControlTime = time.perf_counter()
+        lastAttemptedVersion = -1
 
         while self.running and not self.stopEvent.is_set():
 
@@ -1080,17 +1081,26 @@ class DriveController:
 
             newData, newVersion = self._getLatestTrajectory()
 
-            if newVersion != self.activeVersion:
+            if (
+                newVersion != self.activeVersion
+                and newVersion != lastAttemptedVersion
+            ):
 
-                # Immediately discard the old path.
-                self._clearActiveTrajectory(newVersion)
+                lastAttemptedVersion = newVersion
 
-                if newData is not None:
+                if newData is None:
+
+                    # No replacement trajectory exists.
+                    # Clear the active trajectory and stop safely.
+
+                    self._clearActiveTrajectory(newVersion)
+
+                else:
 
                     try:
 
-                        self.pidController.reset()
-                        lastControlTime = time.perf_counter()
+                        # Build and install the new trajectory without
+                        # discarding the currently active trajectory first.
 
                         self._buildTrajectory(
                             newData,
@@ -1104,7 +1114,11 @@ class DriveController:
                             error
                         )
 
-                        self._clearActiveTrajectory(newVersion)
+                        # Keep the previous valid trajectory.
+                        # Do not issue an emergency stop just because
+                        # a replacement trajectory failed to build.
+
+                    lastControlTime = time.perf_counter()
 
             # --------------------------------------------------
             # 2. UPDATE DRIVE CONTROLLER

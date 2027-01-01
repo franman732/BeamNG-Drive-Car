@@ -27,6 +27,23 @@ dilationKernel = np.ones((46, 46), np.uint8)
 morphologyKernel = np.ones((65, 65), np.uint8)
 distanceKernel = 5
 
+import time
+
+
+def timed_call(name, function, *args, **kwargs):
+
+    start = time.perf_counter()
+
+    try:
+        return function(*args, **kwargs)
+
+    finally:
+        elapsed = (time.perf_counter() - start) * 1000.0
+
+        print(
+            f"[TIMING] {name}: {elapsed:.3f} ms"
+        )
+
 def clear_point(image, point, radius):
 
     height, width = image.shape[:2]
@@ -61,7 +78,7 @@ class occupancyGrid:
         self.endPoint = None
 
     def updateData(self, image, carValues=None):
-
+        totalStart = time.perf_counter()
         """
         Build a complete trajectory package from a processed image.
 
@@ -121,7 +138,9 @@ class occupancyGrid:
         # 2. CREATE OCCUPANCY GRID
         # --------------------------------------------------
 
-        occupancy = create_occupancy_grid(
+        occupancy = timed_call(
+            "create_occupancy_grid",
+            create_occupancy_grid,
             image,
             width,
             height
@@ -131,37 +150,60 @@ class occupancyGrid:
         # 3. FIND THE ENDPOINT
         # --------------------------------------------------
 
-        endPoint = find_end_point(occupancy)
+        endPoint = timed_call(
+            "find_end_point",
+            find_end_point,
+            occupancy
+        )
 
         if endPoint is None:
             raise ValueError("Could not find an endpoint.")
 
         # Clear the start and endpoint areas before path planning.
-        clear_point(occupancy, START_POINT, 5)
-        clear_point(occupancy, endPoint, 5)
+        timed_call(
+            "clear_start_point",
+            clear_point,
+            occupancy,
+            START_POINT,
+            5
+        )
+
+        timed_call(
+            "clear_end_point",
+            clear_point,
+            occupancy,
+            endPoint,
+            5
+        )
 
         # --------------------------------------------------
         # 4. CREATE DISTANCE GRID
         # --------------------------------------------------
 
-        distance = create_distance_grid(occupancy)
+        distance = timed_call(
+            "create_distance_grid",
+            create_distance_grid,
+            occupancy
+        )
 
         # --------------------------------------------------
         # 5. RUN A*
         # --------------------------------------------------
 
-        waypoints = create_path(
+        waypoints = timed_call(
+            "create_path",
+            create_path,
             occupancy,
             START_POINT,
             endPoint,
             distance
         )
 
-        print("START POINT:", START_POINT)
-        print("END POINT:", endPoint)
+        #print("START POINT:", START_POINT)
+        #print("END POINT:", endPoint)
 
-        print("RAW A* WAYPOINTS:")
-        print(np.asarray(waypoints))
+        #print("RAW A* WAYPOINTS:")
+        #print(np.asarray(waypoints))
 
         if waypoints is None or len(waypoints) < 2:
             success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_ERRORS/" + "A invalid path" + ".png", occupancy)
@@ -170,8 +212,10 @@ class occupancyGrid:
         # --------------------------------------------------
         # 6. INTERPOLATE THE PATH
         # --------------------------------------------------
-
-        finalPath = interpolate(
+        
+        finalPath = timed_call(
+            "interpolate",
+            interpolate,
             waypoints,
             occupancy
         )
@@ -215,6 +259,15 @@ class occupancyGrid:
 
         self.carValues = capturedCarValues
         self.endPoint = endPoint
+
+        totalElapsed = (
+            time.perf_counter() - totalStart
+        ) * 1000.0
+
+        print("\n========== VISION PIPELINE TIMING ==========")
+        print(f"TOTAL updateData: {totalElapsed:.3f} ms")
+        print(f"Maximum theoretical update rate: {1000.0 / totalElapsed:.2f} Hz")
+        print("============================================\n")
 
         return self
 
