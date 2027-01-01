@@ -1,7 +1,7 @@
 import numpy as np
 import cv2
 
-gap = .25
+gap = .30
 
 def find_end_point(dilated):
     height, width = dilated.shape[:2]

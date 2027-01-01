@@ -4,7 +4,10 @@ from get_data import get_car_data
 from constants import START_POINT
 from locate_end_point import find_end_point
 from path_interpolation import interpolate
-from A_star_planning import create_path
+from A_star_planning import (
+    create_path,
+    print_hybrid_astar_timings
+)
 
 IMAGE_START_CORNERS = np.array([ # actual pixel values are found by multiplying by width and height to corresponding terms.
                         (0, 1),
@@ -207,7 +210,7 @@ class occupancyGrid:
 
         if waypoints is None or len(waypoints) < 2:
             success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_ERRORS/" + "A invalid path" + ".png", occupancy)
-            raise ValueError("A* did not produce a valid path.")
+            print("A* did not produce a valid path.")
 
         # --------------------------------------------------
         # 6. INTERPOLATE THE PATH
@@ -268,6 +271,8 @@ class occupancyGrid:
         print(f"TOTAL updateData: {totalElapsed:.3f} ms")
         print(f"Maximum theoretical update rate: {1000.0 / totalElapsed:.2f} Hz")
         print("============================================\n")
+
+        print_hybrid_astar_timings()
 
         return self
 

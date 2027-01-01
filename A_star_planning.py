@@ -1,6 +1,11 @@
+
 import numpy as np
 import heapq
 import math
+import time
+import threading
+import copy
+
 
 from constants import (
     METERS_PER_PIXEL,
@@ -10,33 +15,34 @@ from constants import (
 
 
 # ==============================================================================
-# 1. HYBRID A* CONFIGURATION
+# 1. CONFIGURATION
 # ==============================================================================
 
-# The occupancy grid is aligned so the vehicle initially faces the top.
-# Coordinates are (x, y), where positive y points down.
 START_HEADING = (0.0, -1.0)
 
-# Distance traveled during each motion primitive.
 PRIMITIVE_LENGTH_M = 0.25
-
-# Check the vehicle's center frequently along each primitive.
 INTEGRATION_STEP_M = METERS_PER_PIXEL * 0.5
 
-# The goal can be reached within this distance, regardless of final heading.
 GOAL_TOLERANCE_M = 0.20
 
-# Discretization used to distinguish heading states.
 HEADING_BINS = 72
 
-# Maximum number of states expanded before giving up.
-MAX_ITERATIONS = 150000
+# Hard limits on search work.
+#
+# The time budget is the primary limit. The iteration limit is a
+# secondary safeguard in case the clock behaves unexpectedly.
 
-# Cost configuration.
+MAX_SEARCH_TIME_MS = 135.0
+MAX_ITERATIONS = 20000
+
+# Check the deadline every N popped queue entries.
+# A smaller value gives a tighter deadline but adds overhead.
+
+DEADLINE_CHECK_INTERVAL = 8
+
 TRAVELEDVAL = 1.2
 STEERING_COST_WEIGHT = 0.10
 
-# Try several steering angles, including intermediate steering angles.
 STEERING_ANGLES = (
     -MAX_STEERING_ANGLE,
     -0.5 * MAX_STEERING_ANGLE,
@@ -46,29 +52,289 @@ STEERING_ANGLES = (
 )
 
 
+# Precompute values that never change between searches.
+
+_TWO_PI = 2.0 * math.pi
+_HEADING_SCALE = HEADING_BINS / _TWO_PI
+
+_PRIMITIVE_LENGTH_PIXELS = (
+    PRIMITIVE_LENGTH_M / METERS_PER_PIXEL
+)
+
+_GOAL_TOLERANCE_PIXELS = (
+    GOAL_TOLERANCE_M / METERS_PER_PIXEL
+)
+
+_NUMBER_STEPS = max(
+    1,
+    int(math.ceil(
+        PRIMITIVE_LENGTH_M / INTEGRATION_STEP_M
+    ))
+)
+
+_DS = PRIMITIVE_LENGTH_M / _NUMBER_STEPS
+
+_INV_METERS_PER_PIXEL = 1.0 / METERS_PER_PIXEL
+
+_STEERING_DATA = tuple(
+    (
+        steeringAngle,
+        -math.tan(steeringAngle) / WHEELBASE,
+        abs(steeringAngle) / MAX_STEERING_ANGLE
+    )
+    for steeringAngle in STEERING_ANGLES
+)
+
+
 # ==============================================================================
-# 2. GENERAL HELPERS
+# 2. PERFORMANCE TIMING
+# ==============================================================================
+
+LAST_HYBRID_ASTAR_TIMINGS = None
+HYBRID_ASTAR_TIMING_HISTORY = []
+
+MAX_TIMING_HISTORY = 200
+
+_TIMING_LOCK = threading.Lock()
+
+
+class TimingCollector:
+
+    def __init__(self):
+
+        self.statistics = {}
+        self.metadata = {}
+
+    def record(self, name, elapsed):
+
+        stats = self.statistics.get(name)
+
+        if stats is None:
+
+            stats = {
+                "calls": 0,
+                "total": 0.0,
+                "maximum": 0.0
+            }
+
+            self.statistics[name] = stats
+
+        stats["calls"] += 1
+        stats["total"] += elapsed
+
+        if elapsed > stats["maximum"]:
+            stats["maximum"] = elapsed
+
+    def set_metric(self, name, value):
+
+        self.metadata[name] = value
+
+    def snapshot(self, totalElapsed):
+
+        functionStatistics = {}
+
+        for name, stats in self.statistics.items():
+
+            calls = stats["calls"]
+            total = stats["total"]
+
+            functionStatistics[name] = {
+                "calls": calls,
+                "total_ms": total * 1000.0,
+                "average_ms": (
+                    total / calls * 1000.0
+                    if calls
+                    else 0.0
+                ),
+                "maximum_ms": stats["maximum"] * 1000.0
+            }
+
+        result = {
+            "total_ms": totalElapsed * 1000.0,
+            "functions": functionStatistics,
+            "metadata": self.metadata.copy()
+        }
+
+        result["search_loop_ms"] = (
+            functionStatistics.get(
+                "search_loop",
+                {}
+            ).get("total_ms", 0.0)
+        )
+
+        result["simulate_motion_total_ms"] = (
+            functionStatistics.get(
+                "simulate_motion",
+                {}
+            ).get("total_ms", 0.0)
+        )
+
+        return result
+
+
+def get_hybrid_astar_timings():
+
+    with _TIMING_LOCK:
+
+        if LAST_HYBRID_ASTAR_TIMINGS is None:
+            return None
+
+        return copy.deepcopy(
+            LAST_HYBRID_ASTAR_TIMINGS
+        )
+
+
+def print_hybrid_astar_timings():
+
+    with _TIMING_LOCK:
+
+        latest = copy.deepcopy(
+            LAST_HYBRID_ASTAR_TIMINGS
+        )
+
+        history = copy.deepcopy(
+            HYBRID_ASTAR_TIMING_HISTORY
+        )
+
+    if latest is None:
+
+        print("No Hybrid A* timing data is available.")
+        return
+
+    print("\n")
+    print("=" * 65)
+    print("                    HYBRID A* TIMING")
+    print("=" * 65)
+
+    print(
+        f"TOTAL EXECUTION TIME: "
+        f"{latest['total_ms']:.3f} ms"
+    )
+
+    if latest["total_ms"] > 0.0:
+
+        print(
+            f"THEORETICAL MAXIMUM FREQUENCY: "
+            f"{1000.0 / latest['total_ms']:.2f} Hz"
+        )
+
+    print("-" * 65)
+
+    functionOrder = (
+        "setup",
+        "search_loop",
+        "simulate_motion",
+        "reconstruct_path"
+    )
+
+    print("FUNCTION TIMINGS:")
+
+    for name in functionOrder:
+
+        stats = latest["functions"].get(name)
+
+        if stats is None:
+            continue
+
+        print(f"\n{name}:")
+
+        print(f"    Total:   {stats['total_ms']:.3f} ms")
+        print(f"    Average: {stats['average_ms']:.6f} ms")
+        print(f"    Maximum: {stats['maximum_ms']:.3f} ms")
+        print(f"    Calls:   {stats['calls']}")
+
+    metadata = latest["metadata"]
+
+    print("\n" + "-" * 65)
+    print("SEARCH STATISTICS:")
+
+    for key, label in (
+        ("iterations", "Iterations"),
+        ("expanded_states", "Expanded states"),
+        ("generated_nodes", "Generated nodes"),
+        ("motion_attempts", "Motion attempts"),
+        ("accepted_motions", "Accepted motions"),
+        ("rejected_motions", "Rejected motions"),
+        ("same_state_rejections", "Same-state rejections"),
+        ("non_improving_rejections", "Non-improving rejections"),
+        ("stale_queue_entries", "Stale queue entries"),
+        ("maximum_heap_size", "Maximum heap size"),
+        ("path_points", "Final path points")
+    ):
+
+        print(label + ":", metadata.get(key, 0))
+
+    print("Search successful:", metadata.get("success", False))
+    print("Timed out:", metadata.get("timed_out", False))
+    print("Iteration limit reached:", metadata.get("iteration_limit", False))
+
+    print("-" * 65)
+
+    if history:
+
+        print("HISTORICAL PERFORMANCE:")
+        print("Recorded searches:", len(history))
+
+        for key, label in (
+            ("total_ms", "Total execution"),
+            ("search_loop_ms", "Search loop"),
+            ("simulate_motion_total_ms", "Motion simulation")
+        ):
+
+            values = np.asarray(
+                [entry[key] for entry in history],
+                dtype=float
+            )
+
+            print(f"\n{label}:")
+
+            print(f"    Average: {np.mean(values):.3f} ms")
+            print(f"    Median:  {np.median(values):.3f} ms")
+
+            print(
+                f"    95th percentile: "
+                f"{np.percentile(values, 95):.3f} ms"
+            )
+
+            print(f"    Maximum: {np.max(values):.3f} ms")
+
+    print("=" * 65)
+    print("\n")
+
+
+def clear_hybrid_astar_timing_history():
+
+    global LAST_HYBRID_ASTAR_TIMINGS
+
+    with _TIMING_LOCK:
+
+        LAST_HYBRID_ASTAR_TIMINGS = None
+        HYBRID_ASTAR_TIMING_HISTORY.clear()
+
+
+# ==============================================================================
+# 3. GENERAL HELPERS
 # ==============================================================================
 
 def calcDist(p1, p2):
 
-    p1 = np.asarray(p1, dtype=float)
-    p2 = np.asarray(p2, dtype=float)
+    dx = float(p2[0]) - float(p1[0])
+    dy = float(p2[1]) - float(p1[1])
 
-    return np.linalg.norm(p2 - p1)
+    return math.hypot(dx, dy)
 
 
 def normalize_angle(angle):
 
-    return (angle + math.pi) % (2.0 * math.pi) - math.pi
+    return (angle + math.pi) % _TWO_PI - math.pi
 
 
 def heading_to_bin(theta):
 
-    angle = theta % (2.0 * math.pi)
+    angle = theta % _TWO_PI
 
     return int(round(
-        angle * HEADING_BINS / (2.0 * math.pi)
+        angle * _HEADING_SCALE
     )) % HEADING_BINS
 
 
@@ -94,7 +360,7 @@ def get_penalty_value(penalty, x, y):
 
 
 # ==============================================================================
-# 3. VEHICLE MOTION MODEL
+# 4. VEHICLE MOTION MODEL
 # ==============================================================================
 
 def simulate_motion(
@@ -109,37 +375,23 @@ def simulate_motion(
 
     height, width = occupancy.shape
 
-    # Bicycle-model curvature.
-    #
-    # Positive steering represents a left turn.
-    # Since image y increases downward, left turns decrease theta.
-
     curvature = -math.tan(steeringAngle) / WHEELBASE
 
-    numberSteps = max(
-        1,
-        int(math.ceil(PRIMITIVE_LENGTH_M / INTEGRATION_STEP_M))
-    )
-
-    ds = PRIMITIVE_LENGTH_M / numberSteps
+    numberSteps = _NUMBER_STEPS
+    ds = _DS
 
     edgePoints = []
-
     penaltyCost = 0.0
 
-    lastPenaltyPixel = startPixel
+    lastPenaltyX, lastPenaltyY = startPixel
+
+    straight = abs(curvature) < 1e-10
 
     for _ in range(numberSteps):
 
-        deltaTheta = curvature * ds
-        newTheta = theta + deltaTheta
+        newTheta = theta + curvature * ds
 
-        # Integrate the bicycle model.
-        #
-        # This uses the exact circular-arc displacement for
-        # constant steering over this integration step.
-
-        if abs(curvature) < 1e-10:
+        if straight:
 
             dx = ds * math.cos(theta)
             dy = ds * math.sin(theta)
@@ -154,56 +406,56 @@ def simulate_motion(
                 math.cos(theta) - math.cos(newTheta)
             ) / curvature
 
-        # Convert displacement in meters to occupancy-grid pixels.
-
-        x += dx / METERS_PER_PIXEL
-        y += dy / METERS_PER_PIXEL
+        x += dx * _INV_METERS_PER_PIXEL
+        y += dy * _INV_METERS_PER_PIXEL
 
         theta = normalize_angle(newTheta)
 
         pixelX = int(round(x))
         pixelY = int(round(y))
 
-        # Reject motion outside the occupancy grid.
-
-        if not (
-            0 <= pixelX < width and
-            0 <= pixelY < height
+        if (
+            pixelX < 0 or
+            pixelX >= width or
+            pixelY < 0 or
+            pixelY >= height
         ):
             return None
 
-        currentPixel = (pixelX, pixelY)
+        if occupancy[pixelY, pixelX] != 0:
 
-        # Permit the primitive to leave the starting pixel.
-        # All subsequent pixels must be collision-free.
+            if (
+                pixelX != startPixel[0] or
+                pixelY != startPixel[1]
+            ):
+                return None
 
         if (
-            occupancy[pixelY, pixelX] != 0 and
-            currentPixel != startPixel
+            pixelX != lastPenaltyX or
+            pixelY != lastPenaltyY
         ):
-            return None
 
-        # Add clearance penalty when entering a new pixel.
-
-        if currentPixel != lastPenaltyPixel:
-
-            penaltyCost += get_penalty_value(
-                penalty,
-                pixelX,
-                pixelY
+            penaltyValue = float(
+                penalty[pixelY, pixelX]
             )
 
-            lastPenaltyPixel = currentPixel
+            if math.isfinite(penaltyValue) and penaltyValue > 0.0:
+                penaltyCost += penaltyValue
+
+            lastPenaltyX = pixelX
+            lastPenaltyY = pixelY
 
         edgePoints.append((x, y))
 
-    newPose = (x, y, theta)
-
-    return newPose, edgePoints, penaltyCost
+    return (
+        (x, y, theta),
+        edgePoints,
+        penaltyCost
+    )
 
 
 # ==============================================================================
-# 4. PATH RECONSTRUCTION
+# 5. PATH RECONSTRUCTION
 # ==============================================================================
 
 def reconstruct_path(nodes, currentNode):
@@ -213,12 +465,9 @@ def reconstruct_path(nodes, currentNode):
     while currentNode is not None:
 
         nodeChain.append(currentNode)
-
         currentNode = nodes[currentNode][2]
 
     nodeChain.reverse()
-
-    # Start with the original vehicle position.
 
     startPose = nodes[nodeChain[0]][0]
 
@@ -226,29 +475,29 @@ def reconstruct_path(nodes, currentNode):
         (startPose[0], startPose[1])
     ]
 
-    # Every node stores the intermediate positions generated
-    # by the motion primitive connecting it to its parent.
-
     for nodeID in nodeChain[1:]:
 
-        edgePoints = nodes[nodeID][3]
-
-        path.extend(edgePoints)
+        path.extend(
+            nodes[nodeID][3]
+        )
 
     return path
 
 
 # ==============================================================================
-# 5. HYBRID A*
+# 6. HYBRID A* IMPLEMENTATION
 # ==============================================================================
 
-def Hybrid_A_star(
+def _Hybrid_A_star_impl(
     occupancy,
     start,
     end,
     penalty,
-    start_heading=START_HEADING
+    start_heading,
+    timings
 ):
+
+    setupStart = time.perf_counter()
 
     occupancy = np.asarray(occupancy)
 
@@ -266,75 +515,73 @@ def Hybrid_A_star(
 
     height, width = occupancy.shape
 
-    # Convert the input positions into continuous grid coordinates.
-
     startX = float(start[0])
     startY = float(start[1])
 
     endX = float(end[0])
     endY = float(end[1])
 
-    startPixel = (
-        int(round(startX)),
-        int(round(startY))
-    )
+    startPixelX = int(round(startX))
+    startPixelY = int(round(startY))
 
-    # Verify that the start and goal are inside the map.
-
-    if not (
-        0 <= startPixel[0] < width and
-        0 <= startPixel[1] < height
+    if (
+        startPixelX < 0 or
+        startPixelX >= width or
+        startPixelY < 0 or
+        startPixelY >= height
     ):
         return None
 
-    if not (
-        0 <= int(round(endX)) < width and
-        0 <= int(round(endY)) < height
+    endPixelX = int(round(endX))
+    endPixelY = int(round(endY))
+
+    if (
+        endPixelX < 0 or
+        endPixelX >= width or
+        endPixelY < 0 or
+        endPixelY >= height
     ):
         return None
-
-    # Validate the penalty grid.
 
     if penalty is None:
 
         penalty = np.zeros(
             occupancy.shape,
-            dtype=float
+            dtype=np.float64
         )
 
     else:
 
         penalty = np.asarray(
             penalty,
-            dtype=float
+            dtype=np.float64
         )
 
         if penalty.shape != occupancy.shape:
+
             raise ValueError(
                 "Penalty grid and occupancy grid must have matching shapes."
             )
 
-    # Convert the starting heading into an angle.
-    #
-    # theta = atan2(direction_y, direction_x)
-    #
-    # For (0, -1), theta is -pi/2.
+    headingX = float(start_heading[0])
+    headingY = float(start_heading[1])
 
-    heading = np.asarray(
-        start_heading,
-        dtype=float
+    headingMagnitude = math.hypot(
+        headingX,
+        headingY
     )
-
-    headingMagnitude = np.linalg.norm(heading)
 
     if headingMagnitude < 1e-9:
         raise ValueError("Starting heading cannot be zero.")
 
-    heading /= headingMagnitude
+    inverseHeadingMagnitude = 1.0 / headingMagnitude
+
+    headingX *= inverseHeadingMagnitude
+    headingY *= inverseHeadingMagnitude
 
     startTheta = math.atan2(
-        heading[1],
-        heading[0]
+        headingY,
+        headingX
     )
 
     startPose = (
@@ -343,35 +590,25 @@ def Hybrid_A_star(
         startTheta
     )
 
-    # A path shorter than the goal tolerance is not useful
-    # as a driving trajectory.
+    startToGoalDistance = math.hypot(
+        endX - startX,
+        endY - startY
+    )
 
-    if calcDist(
-        (startX, startY),
-        (endX, endY)
-    ) <= GOAL_TOLERANCE_M / METERS_PER_PIXEL:
-
+    if startToGoalDistance <= _GOAL_TOLERANCE_PIXELS:
         return None
 
-    # --------------------------------------------------------------------------
-    # Initialize the search.
-    # --------------------------------------------------------------------------
-
-    startKey = get_state_key(startPose)
+    startKey = (
+        startPixelX,
+        startPixelY,
+        heading_to_bin(startTheta)
+    )
 
     startPenalty = get_penalty_value(
         penalty,
-        startPixel[0],
-        startPixel[1]
+        startPixelX,
+        startPixelY
     )
-
-    # Each node stores:
-    #
-    # (pose, gScore, parentNodeID, edgePoints)
-    #
-    # Nodes are stored by unique ID rather than only by state key.
-    # This keeps previously generated parent paths valid when a better
-    # continuous pose later reaches the same discretized state.
 
     nodes = {
         0: (
@@ -386,119 +623,271 @@ def Hybrid_A_star(
         startKey: 0
     }
 
-    heap = []
-
-    heuristic = calcDist(
-        (startX, startY),
-        (endX, endY)
-    )
-
-    heapq.heappush(
-        heap,
-        (startPenalty + heuristic, startPenalty, 0)
-    )
+    heap = [
+        (
+            startPenalty + startToGoalDistance,
+            startPenalty,
+            0
+        )
+    ]
 
     nextNodeID = 1
-
     goalNode = None
 
-    goalTolerancePixels = (
-        GOAL_TOLERANCE_M / METERS_PER_PIXEL
-    )
+    maximumHeapSize = 1
 
-    primitiveLengthPixels = (
-        PRIMITIVE_LENGTH_M / METERS_PER_PIXEL
+    timings.record(
+        "setup",
+        time.perf_counter() - setupStart
     )
 
     # --------------------------------------------------------------------------
-    # Search.
+    # Counters
     # --------------------------------------------------------------------------
 
     iterations = 0
+    expandedStates = 0
 
-    while heap and iterations < MAX_ITERATIONS:
+    motionAttempts = 0
+    acceptedMotions = 0
+    rejectedMotions = 0
 
-        _, currentG, currentNodeID = heapq.heappop(heap)
+    sameStateRejections = 0
+    nonImprovingRejections = 0
+    staleQueueEntries = 0
+
+    timedOut = False
+    iterationLimitReached = False
+
+    # --------------------------------------------------------------------------
+    # Deadline
+    # --------------------------------------------------------------------------
+
+    searchStart = time.perf_counter()
+
+    deadline = (
+        searchStart +
+        MAX_SEARCH_TIME_MS / 1000.0
+    )
+
+    # Local references avoid repeated global lookups in the hot loop.
+
+    heappop = heapq.heappop
+    heappush = heapq.heappush
+
+    hypot = math.hypot
+    roundFunction = round
+    normalizeAngle = normalize_angle
+    headingToBin = heading_to_bin
+
+    steeringData = _STEERING_DATA
+
+    primitiveCost = (
+        _PRIMITIVE_LENGTH_PIXELS * TRAVELEDVAL
+    )
+
+    steeringWeight = (
+        STEERING_COST_WEIGHT *
+        _PRIMITIVE_LENGTH_PIXELS
+    )
+
+    inverseMetersPerPixel = _INV_METERS_PER_PIXEL
+
+    numberSteps = _NUMBER_STEPS
+    ds = _DS
+
+    # --------------------------------------------------------------------------
+    # Search
+    # --------------------------------------------------------------------------
+
+    while heap:
+
+        if iterations >= MAX_ITERATIONS:
+
+            iterationLimitReached = True
+            break
+
+        if iterations % DEADLINE_CHECK_INTERVAL == 0:
+
+            if time.perf_counter() >= deadline:
+
+                timedOut = True
+                break
+
+        _, currentG, currentNodeID = heappop(heap)
 
         iterations += 1
 
         currentPose, nodeG, _, _ = nodes[currentNodeID]
 
-        currentKey = get_state_key(currentPose)
+        x, y, theta = currentPose
 
-        # Ignore outdated queue entries.
+        currentKey = (
+            int(roundFunction(x)),
+            int(roundFunction(y)),
+            headingToBin(theta)
+        )
 
         if bestNodeForKey.get(currentKey) != currentNodeID:
+
+            staleQueueEntries += 1
             continue
 
         if currentG > nodeG + 1e-9:
+
+            staleQueueEntries += 1
             continue
 
-        x, y, theta = currentPose
+        expandedStates += 1
 
-        # The goal does not specify a final heading.
-        # Any heading is acceptable once the target position is reached.
-
-        distanceToGoal = math.hypot(
+        distanceToGoal = hypot(
             endX - x,
             endY - y
         )
 
-        if distanceToGoal <= goalTolerancePixels:
+        if distanceToGoal <= _GOAL_TOLERANCE_PIXELS:
 
             goalNode = currentNodeID
-
             break
 
         # ----------------------------------------------------------------------
-        # Expand the current state using each steering primitive.
+        # Expand steering primitives
         # ----------------------------------------------------------------------
 
-        for steeringAngle in STEERING_ANGLES:
+        for steeringAngle, curvature, steeringRatio in steeringData:
 
-            result = simulate_motion(
-                currentPose,
-                steeringAngle,
-                occupancy,
-                penalty,
-                startPixel
-            )
+            motionAttempts += 1
 
-            if result is None:
+            # --------------------------------------------------------------
+            # Simulate motion.
+            #
+            # This is intentionally inlined rather than calling a helper.
+            # It avoids function-call overhead thousands of times per search.
+            # --------------------------------------------------------------
+
+            newX = x
+            newY = y
+            newTheta = theta
+
+            penaltyCost = 0.0
+
+            lastPenaltyX = startPixelX
+            lastPenaltyY = startPixelY
+
+            edgePoints = []
+
+            straight = abs(curvature) < 1e-10
+
+            collision = False
+
+            for _ in range(numberSteps):
+
+                nextTheta = newTheta + curvature * ds
+
+                if straight:
+
+                    dx = ds * math.cos(newTheta)
+                    dy = ds * math.sin(newTheta)
+
+                else:
+
+                    dx = (
+                        math.sin(nextTheta) -
+                        math.sin(newTheta)
+                    ) / curvature
+
+                    dy = (
+                        math.cos(newTheta) -
+                        math.cos(nextTheta)
+                    ) / curvature
+
+                newX += dx * inverseMetersPerPixel
+                newY += dy * inverseMetersPerPixel
+
+                newTheta = normalizeAngle(nextTheta)
+
+                pixelX = int(roundFunction(newX))
+                pixelY = int(roundFunction(newY))
+
+                if (
+                    pixelX < 0 or
+                    pixelX >= width or
+                    pixelY < 0 or
+                    pixelY >= height
+                ):
+
+                    collision = True
+                    break
+
+                if occupancy[pixelY, pixelX] != 0:
+
+                    if (
+                        pixelX != startPixelX or
+                        pixelY != startPixelY
+                    ):
+
+                        collision = True
+                        break
+
+                if (
+                    pixelX != lastPenaltyX or
+                    pixelY != lastPenaltyY
+                ):
+
+                    penaltyValue = float(
+                        penalty[pixelY, pixelX]
+                    )
+
+                    if (
+                        math.isfinite(penaltyValue) and
+                        penaltyValue > 0.0
+                    ):
+
+                        penaltyCost += penaltyValue
+
+                    lastPenaltyX = pixelX
+                    lastPenaltyY = pixelY
+
+                edgePoints.append(
+                    (newX, newY)
+                )
+
+            if collision:
+
+                rejectedMotions += 1
                 continue
 
-            newPose, edgePoints, penaltyCost = result
+            acceptedMotions += 1
 
-            newKey = get_state_key(newPose)
+            # --------------------------------------------------------------
+            # State discretization
+            # --------------------------------------------------------------
+
+            newKey = (
+                int(roundFunction(newX)),
+                int(roundFunction(newY)),
+                headingToBin(newTheta)
+            )
 
             if newKey == currentKey:
+
+                sameStateRejections += 1
                 continue
 
-            # Distance traveled is measured in grid pixels.
-            # This preserves the relative scale of your previous A* cost.
-
-            distanceCost = (
-                primitiveLengthPixels * TRAVELEDVAL
-            )
-
-            steeringRatio = (
-                abs(steeringAngle) / MAX_STEERING_ANGLE
-            )
+            # --------------------------------------------------------------
+            # Cost calculation
+            # --------------------------------------------------------------
 
             steeringCost = (
-                STEERING_COST_WEIGHT *
-                steeringRatio *
-                primitiveLengthPixels
+                steeringWeight * steeringRatio
             )
 
             tentativeG = (
                 currentG +
-                distanceCost +
+                primitiveCost +
                 penaltyCost +
                 steeringCost
             )
-
-            # Check whether this state has already been reached more cheaply.
 
             previousNodeID = bestNodeForKey.get(newKey)
 
@@ -507,12 +896,22 @@ def Hybrid_A_star(
                 previousG = nodes[previousNodeID][1]
 
                 if tentativeG >= previousG - 1e-9:
+
+                    nonImprovingRejections += 1
                     continue
 
-            # Store a new immutable search node.
+            # --------------------------------------------------------------
+            # Store improved state
+            # --------------------------------------------------------------
 
             newNodeID = nextNodeID
             nextNodeID += 1
+
+            newPose = (
+                newX,
+                newY,
+                newTheta
+            )
 
             nodes[newNodeID] = (
                 newPose,
@@ -523,17 +922,14 @@ def Hybrid_A_star(
 
             bestNodeForKey[newKey] = newNodeID
 
-            # Euclidean distance is a lower-bound heuristic because
-            # the vehicle cannot travel less than straight-line distance.
-
-            heuristic = math.hypot(
-                endX - newPose[0],
-                endY - newPose[1]
+            heuristic = hypot(
+                endX - newX,
+                endY - newY
             )
 
             newF = tentativeG + heuristic
 
-            heapq.heappush(
+            heappush(
                 heap,
                 (
                     newF,
@@ -542,23 +938,167 @@ def Hybrid_A_star(
                 )
             )
 
+            heapSize = len(heap)
+
+            if heapSize > maximumHeapSize:
+                maximumHeapSize = heapSize
+
     # --------------------------------------------------------------------------
-    # Return the reconstructed path.
+    # Record search timing and counters
+    # --------------------------------------------------------------------------
+
+    searchElapsed = time.perf_counter() - searchStart
+
+    timings.record(
+        "search_loop",
+        searchElapsed
+    )
+
+    timings.set_metric("iterations", iterations)
+    timings.set_metric("expanded_states", expandedStates)
+    timings.set_metric("generated_nodes", len(nodes))
+
+    timings.set_metric("motion_attempts", motionAttempts)
+    timings.set_metric("accepted_motions", acceptedMotions)
+    timings.set_metric("rejected_motions", rejectedMotions)
+
+    timings.set_metric(
+        "same_state_rejections",
+        sameStateRejections
+    )
+
+    timings.set_metric(
+        "non_improving_rejections",
+        nonImprovingRejections
+    )
+
+    timings.set_metric(
+        "stale_queue_entries",
+        staleQueueEntries
+    )
+
+    timings.set_metric(
+        "maximum_heap_size",
+        maximumHeapSize
+    )
+
+    timings.set_metric("timed_out", timedOut)
+
+    timings.set_metric(
+        "iteration_limit",
+        iterationLimitReached
+    )
+
+    # --------------------------------------------------------------------------
+    # Return path
     # --------------------------------------------------------------------------
 
     if goalNode is None:
+
+        timings.set_metric("success", False)
+        timings.set_metric("path_points", 0)
+
         return None
+
+    reconstructionStart = time.perf_counter()
 
     path = reconstruct_path(
         nodes,
         goalNode
     )
 
+    timings.record(
+        "reconstruct_path",
+        time.perf_counter() - reconstructionStart
+    )
+
+    timings.set_metric("success", True)
+    timings.set_metric("path_points", len(path))
+
     return path
 
 
 # ==============================================================================
-# 6. COMPATIBILITY FUNCTIONS
+# 7. PUBLIC HYBRID A* FUNCTION
+# ==============================================================================
+
+def Hybrid_A_star(
+    occupancy,
+    start,
+    end,
+    penalty,
+    start_heading=START_HEADING
+):
+
+    global LAST_HYBRID_ASTAR_TIMINGS
+
+    timings = TimingCollector()
+
+    totalStart = time.perf_counter()
+
+    result = None
+    errorOccurred = False
+
+    try:
+
+        result = _Hybrid_A_star_impl(
+            occupancy,
+            start,
+            end,
+            penalty,
+            start_heading,
+            timings
+        )
+
+        return result
+
+    except Exception:
+
+        errorOccurred = True
+        raise
+
+    finally:
+
+        totalElapsed = (
+            time.perf_counter() - totalStart
+        )
+
+        timings.set_metric(
+            "success",
+            result is not None and not errorOccurred
+        )
+
+        if errorOccurred:
+            timings.set_metric("error", True)
+
+        if result is not None:
+
+            timings.set_metric(
+                "path_points",
+                len(result)
+            )
+
+        snapshot = timings.snapshot(
+            totalElapsed
+        )
+
+        with _TIMING_LOCK:
+
+            LAST_HYBRID_ASTAR_TIMINGS = snapshot
+
+            HYBRID_ASTAR_TIMING_HISTORY.append(
+                snapshot
+            )
+
+            if len(HYBRID_ASTAR_TIMING_HISTORY) > MAX_TIMING_HISTORY:
+
+                del HYBRID_ASTAR_TIMING_HISTORY[
+                    0
+                ]
+
+
+# ==============================================================================
+# 8. COMPATIBILITY FUNCTIONS
 # ==============================================================================
 
 def A_star(

@@ -272,21 +272,13 @@ class PhotoController:
 
                     self.lastError = errorMessage
 
-                # Do not let the vehicle continue following
-                # an old trajectory if the new frame failed.
+                # A failed frame does not invalidate the last
+                # successfully generated trajectory.
+                #
+                # DriveController will continue following its
+                # currently active trajectory.
 
-                if self.failSafeOnError:
-
-                    try:
-                        self.driveController.updateTrajectory(None)
-
-                    except Exception as controllerError:
-
-                        print(
-                            "PhotoController could not stop "
-                            "DriveController:",
-                            controllerError
-                        )
+                pass
 
             finally:
 

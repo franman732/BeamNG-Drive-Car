@@ -990,6 +990,12 @@ class DriveController:
             feedforwardAcceleration=feedforwardAcceleration
         )
 
+        with self.outputLock:
+            self.targetSteering = float(targetSteering)
+            self.targetVelocity = float(targetVelocity)
+            self.currentVelocity = float(currentVelocity)
+            self.currentCurvature = float(currentCurvature)
+
         """print(
             f"PATH INDEX: {closestIndex} | "
             f"CURRENT VELOCITY: {currentVelocity:.3f} | "
@@ -1070,6 +1076,10 @@ class DriveController:
         lastControlTime = time.perf_counter()
         lastAttemptedVersion = -1
 
+        # Tracks whether the controller has already sent a safe-stop command.
+        # This prevents repeatedly sending identical stop commands every frame.
+        safeStopActive = False
+
         while self.running and not self.stopEvent.is_set():
 
             # Schedule the next update.
@@ -1094,6 +1104,7 @@ class DriveController:
                     # Clear the active trajectory and stop safely.
 
                     self._clearActiveTrajectory(newVersion)
+                    safeStopActive = True
 
                 else:
 
@@ -1144,9 +1155,17 @@ class DriveController:
                             dt
                         )
 
+                        # A valid driving command was sent.
+                        safeStopActive = False
+
                     else:
 
-                        self._setSafeOutputs()
+                        # Send a safe-stop command only when entering
+                        # the safe-stop state.
+
+                        if not safeStopActive:
+                            self._setSafeOutputs()
+                            safeStopActive = True
 
                 except Exception as error:
 
@@ -1155,11 +1174,21 @@ class DriveController:
                         error
                     )
 
-                    self._setSafeOutputs()
+                    # Send a safe-stop command only once until
+                    # normal controller operation resumes.
+
+                    if not safeStopActive:
+                        self._setSafeOutputs()
+                        safeStopActive = True
 
             else:
 
-                self._setSafeOutputs()
+                # No active trajectory.
+                # Avoid sending the same stop command every iteration.
+
+                if not safeStopActive:
+                    self._setSafeOutputs()
+                    safeStopActive = True
 
             # --------------------------------------------------
             # 3. CONTROL LOOP TIMING
