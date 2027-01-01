@@ -20,10 +20,16 @@ from constants import (
 
 START_HEADING = (0.0, -1.0)
 
-PRIMITIVE_LENGTH_M = 0.25
+PRIMITIVE_LENGTH_M = 0.60
 INTEGRATION_STEP_M = METERS_PER_PIXEL * 0.5
 
-GOAL_TOLERANCE_M = 0.20
+GOAL_TOLERANCE_M = 0.40
+
+# >1 makes the search head for the goal instead of fanning out.
+HEURISTIC_WEIGHT = 1.5
+
+# If the search runs out, still use a path that got at least this far.
+MIN_PARTIAL_PATH_M = 3.0
 
 HEADING_BINS = 72
 
@@ -633,6 +639,7 @@ def _Hybrid_A_star_impl(
 
     nextNodeID = 1
     goalNode = None
+    bestNode, bestH = 0, startToGoalDistance
 
     maximumHeapSize = 1
 
@@ -927,7 +934,10 @@ def _Hybrid_A_star_impl(
                 endY - newY
             )
 
-            newF = tentativeG + heuristic
+            newF = tentativeG + HEURISTIC_WEIGHT * heuristic
+
+            if heuristic < bestH:
+                bestNode, bestH = newNodeID, heuristic
 
             heappush(
                 heap,
@@ -992,6 +1002,12 @@ def _Hybrid_A_star_impl(
     # --------------------------------------------------------------------------
     # Return path
     # --------------------------------------------------------------------------
+
+    # Out of time or options: fall back to the path that got closest to the goal.
+    progress = startToGoalDistance - bestH
+
+    if goalNode is None and progress >= MIN_PARTIAL_PATH_M / METERS_PER_PIXEL:
+        goalNode = bestNode
 
     if goalNode is None:
 

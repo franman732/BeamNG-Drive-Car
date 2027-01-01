@@ -2,12 +2,16 @@ import numpy as np
 from constants import (
     METERS_PER_PIXEL,
     MAX_STEERING_ANGLE,
-    MAX_LONG_ACCEL,
-    MAX_LONG_DECEL,
     WHEELBASE,
     MAX_VELOCITY,
     MAX_LAT_ACCEL
 )
+
+# Gentler than the car's physical limits, so throttle and brake are not slammed.
+PLAN_ACCEL = 3.0    # [m/s^2]
+PLAN_DECEL = 4.0    # [m/s^2]
+SMOOTHING_SAMPLES = 29   # about 2 m of path
+
 
 def calculate_curvature(interpolatedPath):
     pos, vel, acc = interpolatedPath
@@ -48,14 +52,21 @@ def build_linear_velocity_profile(interpolatedPath, curvature, startSpeed=0.0, e
     distances = np.linalg.norm(np.diff(pos, axis=0), axis=1) * METERS_PER_PIXEL
 
     # Calculate maximum velocity allowed by curvature
+    # One full-lock step in the A* path is not a hairpin, so average first.
+    smoothed = np.convolve(
+        np.pad(np.abs(curvature), SMOOTHING_SAMPLES // 2, mode="edge"),
+        np.ones(SMOOTHING_SAMPLES) / SMOOTHING_SAMPLES,
+        mode="valid"
+    )
     curvatureVelocity = np.sqrt(
-        MAX_LAT_ACCEL / np.maximum(np.abs(curvature), 1e-9)
+        MAX_LAT_ACCEL / np.maximum(smoothed, 1e-9)
     )
 
     # Calculate maximum velocity allowed by steering angle
     maxCurvature = np.tan(MAX_STEERING_ANGLE) / WHEELBASE
 
-    curvatureVelocity[np.abs(curvature) > maxCurvature] = 0.0
+    # Do not zero the speed here: numerical noise on a full-lock arc would cause
+    # full braking. The lateral-acceleration limit above already slows the car.
 
     # Apply maximum straight-line velocity
     velocityProfile = np.minimum(curvatureVelocity, MAX_VELOCITY)
@@ -68,7 +79,7 @@ def build_linear_velocity_profile(interpolatedPath, curvature, startSpeed=0.0, e
     for i in range(1, len(velocityProfile)):
         maxVelocity = np.sqrt(
             velocityProfile[i - 1] ** 2
-            + 2 * MAX_LONG_ACCEL * distances[i - 1]
+            + 2 * PLAN_ACCEL * distances[i - 1]
         )
 
         velocityProfile[i] = min(velocityProfile[i], maxVelocity)
@@ -77,7 +88,7 @@ def build_linear_velocity_profile(interpolatedPath, curvature, startSpeed=0.0, e
     for i in range(len(velocityProfile) - 2, -1, -1):
         maxVelocity = np.sqrt(
             velocityProfile[i + 1] ** 2
-            + 2 * MAX_LONG_DECEL * distances[i]
+            + 2 * PLAN_DECEL * distances[i]
         )
 
         velocityProfile[i] = min(velocityProfile[i], maxVelocity)

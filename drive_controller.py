@@ -15,6 +15,7 @@ from constants import (
 from pid_controller import PIDController, BeamNGCommandSender
 
 import numpy as np
+import os
 import threading
 import time
 
@@ -27,7 +28,12 @@ LOOKAHEAD_DIST = 1.2
 LOOKAHEAD_GAIN = 0.35
 
 MIN_LOOKAHEAD = 1.5
-MAX_LOOKAHEAD = 3.0
+MAX_LOOKAHEAD = 6.0
+
+MIN_REMAINING_PATH = 2.0     # [m] below this, stop steering at the path end
+MAX_PATH_AGE = 1.0           # [s] older than this, the path is stale
+MAX_STEER_LAT_ACCEL = 4.0    # [m/s^2] limits steering at speed
+MAX_STEER_RATE = 1.0         # [steering input per second]
 
 class DriveController:
     def __init__(self, updateRate=60):
@@ -78,6 +84,11 @@ class DriveController:
 
         # Vehicle speed at trajectory capture
         self.carSpeed = 0.0
+
+        # Path age, steering limiter and debug log
+        self.pathTime = 0.0
+        self.lastSteering = 0.0
+        self.logFile = None
 
         # PID controller and BeamNG communication
         self.pidController = PIDController(
@@ -332,7 +343,6 @@ class DriveController:
 
     @staticmethod
     def calculatePurePursuit(targetLocal):
-        print("TARGET: ", targetLocal)
         forward = targetLocal[0]
         left = targetLocal[1]
 
@@ -348,8 +358,6 @@ class DriveController:
         steeringAngle = np.arctan(
             WHEELBASE * curvature
         )
-
-        print("STEERING ANGLE CALCULATED: ", steeringAngle)
 
         steeringAngle = np.clip(
             steeringAngle,
@@ -813,6 +821,7 @@ class DriveController:
             self.referenceYaw = referenceYaw
 
             self.carSpeed = startSpeed
+            self.pathTime = time.perf_counter()
 
             # Reset tracking for the new path.
             self.trajectoryProgress = 0
@@ -909,7 +918,13 @@ class DriveController:
             self.find_closest_point(
                 self.pathPositions,
                 self.carOccPos,
-                self.trajectoryProgress
+                self.trajectoryProgress,
+                # A new path arrives late, so the car may already be well along
+                # it: search all of it the first time, then only just ahead.
+                searchAhead=(
+                    len(self.pathPositions)
+                    if self.trajectoryProgress == 0 else 30
+                )
             )
         )
 
@@ -940,6 +955,21 @@ class DriveController:
         )
 
         targetPoint = self.pathPositions[targetIndex]
+
+        # Past the end, carry on straight, so the target never bunches up
+        # under the car and blows up the steering angle.
+        overshoot = targetDistance - self.cumulativeDistances[-1]
+
+        if overshoot > 0.0:
+            direction = self.pathPositions[-1] - self.pathPositions[-8:][0]
+            direction = direction / max(np.linalg.norm(direction), 1e-9)
+            targetPoint = targetPoint + direction * overshoot / METERS_PER_PIXEL
+
+        remaining = (
+            self.cumulativeDistances[-1]
+            - self.cumulativeDistances[closestIndex]
+        )
+        pathAge = time.perf_counter() - self.pathTime
 
         # --------------------------------------------------
         # 6. PURE PURSUIT STEERING
@@ -990,6 +1020,24 @@ class DriveController:
             feedforwardAcceleration=feedforwardAcceleration
         )
 
+        # Nothing trustworthy left to follow: hold the wheel and brake gently.
+        # Never aim at the last point, which is beside or behind the car.
+        if remaining < MIN_REMAINING_PATH or pathAge > MAX_PATH_AGE:
+            controls = {
+                "steering": self.lastSteering,
+                "throttle": 0.0,
+                "brake": 0.3
+            }
+
+        controls["steering"] = self._limitSteering(
+            controls["steering"], currentVelocity, dt
+        )
+
+        self._log(
+            currentCarPos, currentCarYaw, currentVelocity, pathAge,
+            closestIndex, remaining, targetLocalMeters, controls
+        )
+
         with self.outputLock:
             self.targetSteering = float(targetSteering)
             self.targetVelocity = float(targetVelocity)
@@ -1010,6 +1058,44 @@ class DriveController:
         # Send commands directly to BeamNG.
 
         self.commandSender.send(controls)
+
+    def _limitSteering(self, steering, speed, dt):
+        """Cap steering by speed, then cap how fast it can change."""
+
+        speed = max(abs(speed), 1.0)
+        limit = (
+            np.arctan(WHEELBASE * MAX_STEER_LAT_ACCEL / speed ** 2)
+            / MAX_STEERING_ANGLE
+        )
+        steering = np.clip(steering, -limit, limit)
+
+        maxChange = MAX_STEER_RATE * dt
+        steering = np.clip(
+            steering,
+            self.lastSteering - maxChange,
+            self.lastSteering + maxChange
+        )
+
+        self.lastSteering = float(steering)
+        return self.lastSteering
+
+    def _log(self, position, yaw, speed, pathAge, index, remaining,
+             target, controls):
+
+        if self.logFile is None:
+            os.makedirs("debug", exist_ok=True)
+            self.logFile = open("debug/drive_log.csv", "w", buffering=1)
+            self.logFile.write(
+                "t,x,y,yaw,speed,path_age,index,remaining_m,"
+                "target_fwd,target_left,steering,throttle,brake\n"
+            )
+
+        self.logFile.write(
+            f"{time.perf_counter():.3f},{position[0]:.3f},{position[1]:.3f},"
+            f"{yaw:.4f},{speed:.2f},{pathAge:.3f},{index},{remaining:.2f},"
+            f"{target[0]:.2f},{target[1]:.2f},{controls['steering']:.4f},"
+            f"{controls['throttle']:.2f},{controls['brake']:.2f}\n"
+        )
 
     def _setSafeOutputs(self):
 

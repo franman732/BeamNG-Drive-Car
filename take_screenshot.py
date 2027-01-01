@@ -49,8 +49,15 @@ def create_masks(HSV):
     cv2.fillPoly(streetMask, [streetVertices], 255)
 
     h = HSV[:, :, 0]
-    yellowMask = (20 < h) & (h < 30)
-    car = (yellowMask * 255).astype(np.uint8)
+    s = HSV[:, :, 1]
+
+    # Remove the yellow car only around the car, and only strongly coloured
+    # pixels, so warm-looking white paint and yellow road lines survive.
+    yellowMask = (20 < h) & (h < 30) & (s > 100)
+    nearCar = np.zeros_like(yellowMask)
+    nearCar[int(height * 0.48):int(height * 0.95),
+            int(width * 0.37):int(width * 0.63)] = True
+    car = ((yellowMask & nearCar) * 255).astype(np.uint8)
 
     kernel = np.ones((5, 5), np.uint8)
     blurredCar = cv2.GaussianBlur(car, (7,7), 5)
@@ -158,12 +165,17 @@ def process_image(originalImage):
 
     vSum = calc_Vsum(HSV, finalMask)
 
+    # Yellow lines are too saturated / dim for the white-paint filters.
+    h, s, v = cv2.split(HSV)
+    yellowPaint = (15 < h) & (h < 35) & (s > 90) & (v > 150)
+    yellowPaint = cv2.bitwise_and((yellowPaint * 255).astype(np.uint8), finalMask)
+
     if vSum >= 180000000:
 
         if DEBUG_CAPTURE:
             print("GRAY")
 
-        filteredGray = filter_gray(gray, finalMask)
+        filteredGray = cv2.bitwise_or(filter_gray(gray, finalMask), yellowPaint)
         finalImage = post_process_gray(filteredGray)
 
     else:
@@ -171,7 +183,7 @@ def process_image(originalImage):
         if DEBUG_CAPTURE:
             print("HSV")
 
-        filteredHSV = filter_HSV(HSV, finalMask)
+        filteredHSV = cv2.bitwise_or(filter_HSV(HSV, finalMask), yellowPaint)
         finalImage = post_process_HSV(filteredHSV)
 
     return finalImage

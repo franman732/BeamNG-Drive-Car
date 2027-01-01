@@ -1,7 +1,9 @@
 from take_screenshot import take_screenshot, process_image
 from get_data import get_car_data
 
+import cv2
 import numpy as np
+import os
 import threading
 import time
 import pprint
@@ -54,6 +56,8 @@ class PhotoController:
 
         self.lastFrameStart = None
         self.lastError = None
+
+        self.lastSaved = {}
 
     # --------------------------------------------------
     # PUBLIC FUNCTIONS
@@ -191,10 +195,16 @@ class PhotoController:
         # 5. BUILD COMPLETE TRAJECTORY DATA
         # --------------------------------------------------
 
-        newData.updateData(
-            processedImage,
-            carValues
-        )
+        try:
+            newData.updateData(
+                processedImage,
+                carValues
+            )
+        except Exception:
+            self._saveScreenshot(rawImage, "fail")
+            raise
+
+        self._saveScreenshot(rawImage, "ok")
 
         if newData.path is None:
             raise ValueError("No interpolated path was generated.")
@@ -214,6 +224,21 @@ class PhotoController:
         with self.metricsLock:
             self.framesPublished += 1
             self.lastError = None
+
+    def _saveScreenshot(self, rawImage, tag):
+        """Keep one screenshot per tag every 2 s, named by the log's clock."""
+
+        now = time.perf_counter()
+
+        if now - self.lastSaved.get(tag, 0.0) < 2.0:
+            return
+
+        self.lastSaved[tag] = now
+        os.makedirs("debug", exist_ok=True)
+        cv2.imwrite(
+            f"debug/{now:.3f}_{tag}.png",
+            cv2.cvtColor(rawImage, cv2.COLOR_RGB2BGR)
+        )
 
     # --------------------------------------------------
     # MAIN PHOTO LOOP

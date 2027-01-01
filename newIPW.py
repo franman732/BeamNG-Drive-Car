@@ -210,7 +210,7 @@ class occupancyGrid:
 
         if waypoints is None or len(waypoints) < 2:
             success = cv2.imwrite("C:/Users/Nathaniel/Documents/BEAMNG_ERRORS/" + "A invalid path" + ".png", occupancy)
-            print("A* did not produce a valid path.")
+            raise ValueError("A* did not produce a valid path.")
 
         # --------------------------------------------------
         # 6. INTERPOLATE THE PATH
@@ -291,6 +291,12 @@ def create_occupancy_grid(image, imageWidth, imageHeight):
 
     morphed = cv2.morphologyEx(bev, cv2.MORPH_CLOSE, morphologyKernel)
     dilated = cv2.dilate(morphed, dilationKernel)
+
+    # Near the car, only the paint itself blocks. Otherwise a car close to a line
+    # starts inside the inflated area and no path can be found to get away.
+    nearCar = np.zeros_like(dilated)
+    cv2.circle(nearCar, START_POINT, 80, 255, -1)
+    dilated[nearCar > 0] = morphed[nearCar > 0]
 
     return dilated
 
