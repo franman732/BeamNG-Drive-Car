@@ -1,4 +1,4 @@
-from get_data import get_car_data
+from get_data import get_car_data, world_to_vehicle
 from create_velocity_profiles import (
     build_linear_velocity_profile,
     calculate_curvature
@@ -89,6 +89,8 @@ class DriveController:
 
         # Path age, steering limiter and debug log
         self.pathTime = 0.0
+        self.activeLane = None
+        self.frameCheck = "no_path"
         self.laneOffset = self.laneWidth = self.fitError = float("nan")
         self.lastSteering = 0.0
         self.logFile = None
@@ -217,18 +219,8 @@ class DriveController:
         referenceYaw
     ):
 
-        # Convert global displacement into the original
-        # vehicle's forward and left coordinate directions.
-
-        c = np.cos(referenceYaw)
-        s = np.sin(referenceYaw)
-
-        forwardDisplacement = (
-            deltaX * s - deltaY * c
-        )
-
-        leftDisplacement = (
-            deltaX * c + deltaY * s
+        forwardDisplacement, leftDisplacement = world_to_vehicle(
+            deltaX, deltaY, referenceYaw
         )
 
         # Occupancy-grid x points right.
@@ -244,12 +236,9 @@ class DriveController:
             + pixelDisplacement
         )
 
-        # Positive BeamNG yaw corresponds to a left turn.
-        # Positive image rotation corresponds to a right turn.
-
-        gridAngle = -deltaAngle
-
-        gridAngle = DriveController.wrap_angle(gridAngle)
+        # Both the raw telemetry and the image rotate positive to the
+        # right. Wrap differences when the sender crosses +/- pi.
+        gridAngle = DriveController.wrap_angle(deltaAngle)
 
         return currentGridPosition, gridAngle
 
@@ -286,18 +275,10 @@ class DriveController:
         currentHeading
     ):
 
-        velocityX = globalVelocity[0]
-        velocityY = globalVelocity[1]
-
-        # BeamNG vehicle forward direction:
-        # [sin(yaw), -cos(yaw)]
-
-        longitudinalVelocity = (
-            velocityX * np.sin(currentHeading)
-            - velocityY * np.cos(currentHeading)
+        forward, _ = world_to_vehicle(
+            globalVelocity[0], globalVelocity[1], currentHeading
         )
-
-        return longitudinalVelocity
+        return forward
 
     # --------------------------------------------------
     # PATH TRACKING
@@ -645,6 +626,41 @@ class DriveController:
 
         return curvatureMeters
 
+    def _checkLaneUpdate(self, lane, position, yaw, captured, length, speed):
+        """Check continuity in the previous camera frame, allowing real motion."""
+        previous = self.activeLane
+        if previous is None or lane is None:
+            return "accepted"
+        gap = captured - self.pathTime
+        if gap <= 0.0:
+            return "out_of_order"
+        if gap > MAX_PATH_AGE and speed < 1.0:
+            # Allow a fresh start after stopping or resetting the vehicle.
+            return "accepted"
+
+        delta = position - self.referencePosition
+        pos, angle = self.transformToOccupancyGrid(
+            delta[0], delta[1], yaw - self.referenceYaw,
+            1.0 / METERS_PER_PIXEL, START_POINT, self.referenceYaw
+        )
+        # Project the proposed lane center at the new axle into the old
+        # grid. A one-lane jump can still have a very low polynomial error.
+        offset = lane.center[START_POINT[1]] - START_POINT[0]
+        x = pos[0] + offset * np.cos(angle)
+        y = pos[1] + offset * np.sin(angle)
+        if previous.end_row <= y <= len(previous.center) - 1:
+            old_x = np.interp(y, np.arange(len(previous.center)), previous.center)
+            jump_m = abs(x - old_x) * METERS_PER_PIXEL
+            if jump_m > 0.30 * previous.width_m:
+                return "lane_jump"
+
+            # A single bad frame in the log cut a 34 m view to 12.6 m
+            # and shifted the fitted center. Bridge only a brief dropout.
+            available = (pos[1] - previous.end_row) * METERS_PER_PIXEL
+            if gap < 0.20 and length < 0.55 * available and jump_m > 0.35:
+                return "short_outlier"
+        return "accepted"
+
     def _buildTrajectory(self, newData, newVersion):
 
         """
@@ -793,6 +809,15 @@ class DriveController:
         if not np.isfinite(captured) or time.perf_counter() - captured > MAX_PATH_AGE:
             raise ValueError("Frame expired during processing.")
 
+        lane = getattr(newData, "lane", None)
+        check = self._checkLaneUpdate(lane, referencePosition, referenceYaw, captured,
+                                      cumulativeDistances[-1], startSpeed)
+        if check != "accepted":
+            # Preserve the original timestamp. Rejected frames must never
+            # extend the validity of the last usable path.
+            self.frameCheck = check
+            return False
+
         # Only install this path if it is still the newest
         # trajectory. This prevents an older path from
         # replacing a newer one after processing.
@@ -814,7 +839,8 @@ class DriveController:
 
             self.carSpeed = startSpeed
             self.pathTime = float(captured)
-            lane = getattr(newData, "lane", None)
+            self.activeLane = lane
+            self.frameCheck = check
             if lane is not None:
                 # Positive offset means the lane center is to the right.
                 self.laneOffset = (lane.center[START_POINT[1]] - START_POINT[0]) * METERS_PER_PIXEL
@@ -961,7 +987,7 @@ class DriveController:
             self.currentVelocity = float(currentVelocity)
             self.currentCurvature = float(curvature)
         self._log(currentCarPos, currentCarYaw, currentVelocity, age, i, remaining,
-                  target, controls, velocity, status, dt)
+                  target, controls, velocity, status, dt, np.hypot(*currentCarVel[:2]))
 
     def _limitSteering(self, steering, speed, dt):
         # Convert a lateral-acceleration bound to normalized steering.
@@ -975,7 +1001,7 @@ class DriveController:
         return self.lastSteering
 
     def _log(self, position, yaw, speed, pathAge, index, remaining, target,
-             controls, profile_speed, status, dt):
+             controls, profile_speed, status, dt, ground_speed):
         if not self.logEnabled:
             return
         try:
@@ -986,7 +1012,8 @@ class DriveController:
                     "t,x,y,yaw,speed,path_age,index,remaining_m,"
                     "target_fwd,target_left,steering,throttle,brake,"
                     "speed_kmh,target_kmh,status,curvature_per_m,dt_s,"
-                    "lane_center_right_m,lane_width_m,fit_error_m\n")
+                    "lane_center_right_m,lane_width_m,fit_error_m,ground_kmh,"
+                    "frame_forward_m,frame_left_m,frame_id,frame_check\n")
             self.logFile.write(
                 f"{time.perf_counter():.3f},{position[0]:.3f},{position[1]:.3f},"
                 f"{yaw:.4f},{speed:.2f},{pathAge:.3f},{index},{remaining:.2f},"
@@ -994,7 +1021,11 @@ class DriveController:
                 f"{controls['throttle']:.3f},{controls['brake']:.3f},"
                 f"{speed*3.6:.2f},{profile_speed*3.6:.2f},{status},"
                 f"{self.curvature[index]:.6f},{dt:.5f},"
-                f"{self.laneOffset:.3f},{self.laneWidth:.3f},{self.fitError:.3f}\n")
+                f"{self.laneOffset:.3f},{self.laneWidth:.3f},{self.fitError:.3f},"
+                f"{3.6*ground_speed:.2f},"
+                f"{(START_POINT[1]-self.carOccPos[1])*METERS_PER_PIXEL:.3f},"
+                f"{(START_POINT[0]-self.carOccPos[0])*METERS_PER_PIXEL:.3f},"
+                f"{self.activeVersion},{self.frameCheck}\n")
         except OSError as error:
             print("Drive logging disabled:", error)
             self.logEnabled = False
@@ -1048,16 +1079,16 @@ class DriveController:
         self.carOccAngle = 0.0
 
         self.activeVersion = newVersion
+        self.activeLane = None
+        self.frameCheck = "no_path"
 
     def _controllerLoop(self):
         """Time every control tick independently of vision updates."""
-        nextUpdate = time.perf_counter()
-        lastControlTime = nextUpdate - self.updateInterval
+        lastControlTime = time.perf_counter() - self.updateInterval
         lastAttemptedVersion = -1
         lastError = None
         try:
             while self.running and not self.stopEvent.is_set():
-                nextUpdate += self.updateInterval
                 newData, version = self._getLatestTrajectory()
                 if version != lastAttemptedVersion:
                     lastAttemptedVersion = version
@@ -1089,11 +1120,11 @@ class DriveController:
                         lastError = str(error)
                     self._setSafeOutputs()
 
-                remaining = nextUpdate - time.perf_counter()
+                # Schedule from the actual tick. A Windows capture stall
+                # should not trigger a second command 0.5 ms later.
+                remaining = self.updateInterval - (time.perf_counter() - lastControlTime)
                 if remaining > 0:
                     self.stopEvent.wait(remaining)
-                else:
-                    nextUpdate = time.perf_counter()
         finally:
             self.running = False
             self._setSafeOutputs()

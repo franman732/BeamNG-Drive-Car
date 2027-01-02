@@ -8,6 +8,16 @@ import numpy as np
 
 from constants import MAX_TELEMETRY_AGE
 
+def world_to_vehicle(dx, dy, yaw):
+    """Project a world vector onto forward and left using raw BNG1 yaw.
+
+    In this feed, yaw zero points along world -Y. Turning left toward
+    world +X decreases yaw. Use the same axes for position and velocity.
+    """
+    c, s = np.cos(yaw), np.sin(yaw)
+    return -dx * s - dy * c, dx * c - dy * s
+
+
 def _readonly_copy(arr: np.ndarray) -> np.ndarray:
     out = arr.copy()
     out.setflags(write=False)
@@ -72,7 +82,8 @@ class BeamNGData:
     def create_vehicle_to_world(self, carRotation):
         cr, sr = np.cos(carRotation[0]), np.sin(carRotation[0])  # cosineRoll, sineRoll
         cp, sp = np.cos(carRotation[1]), np.sin(carRotation[1])
-        cy, sy = np.cos(carRotation[2]), np.sin(carRotation[2])
+        # BNG1 yaw is clockwise, the rotation matrix is counterclockwise.
+        cy, sy = np.cos(carRotation[2]), -np.sin(carRotation[2])
 
         rRoll = np.array([
             [cr, 0, -sr],
