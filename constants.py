@@ -8,7 +8,7 @@ MAX_STEERING_ANGLE = 0.5688           # about 32.6 degrees at full input
 WHEELBASE = 2.65
 MAX_LONG_ACCEL = 10.0
 MAX_LONG_DECEL = 13.0
-MAX_VELOCITY = 20.0                   # 72 km/h
+MAX_VELOCITY = 35.76                   # 72 km/h
 MAX_LAT_ACCEL = 2.0                   # desired lateral acceleration in turns
 STEERING_SIGN = -1.0                  # positive wheel angle = left, CMD1 left = negative
 STEERING_GAIN = 1.0                   # 1.0 assumes linear input up to full lock
