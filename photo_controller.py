@@ -6,7 +6,8 @@ import numpy as np
 import os
 import threading
 import time
-import pprint
+from constants import SAVE_SCREENSHOTS
+from newIPW import occupancyGrid
 
 
 class PhotoController:
@@ -64,7 +65,6 @@ class PhotoController:
     # --------------------------------------------------
 
     def start(self):
-        print("PHOTOCONTROLLER!")
         """Start the persistent photo-processing thread."""
 
         if self.thread is not None and self.thread.is_alive():
@@ -129,7 +129,9 @@ class PhotoController:
         # 1. CAPTURE SCREENSHOT
         # --------------------------------------------------
 
+        before = time.perf_counter()
         rawImage = take_screenshot()
+        captured = 0.5 * (before + time.perf_counter())
 
         if rawImage is None:
             raise ValueError("Screenshot capture failed.")
@@ -141,10 +143,8 @@ class PhotoController:
         # 2. CAPTURE VEHICLE TELEMETRY
         # --------------------------------------------------
 
-        # Capture telemetry immediately after the screenshot,
-        # before performing image processing.
-
-        carData = get_car_data()
+        # Match the image to telemetry before doing any planning.
+        carData = get_car_data(captured)
 
         if carData is None:
             raise ValueError("Vehicle telemetry is unavailable.")
@@ -184,11 +184,6 @@ class PhotoController:
         # 4. CREATE A NEW OCCUPANCY GRID OBJECT
         # --------------------------------------------------
 
-        # Import locally because newIPW imports START_POINT
-        # from main.py. This avoids importing it prematurely
-        # while main.py may still be initializing.
-        from newIPW import occupancyGrid
-
         newData = occupancyGrid()
 
         # --------------------------------------------------
@@ -198,13 +193,12 @@ class PhotoController:
         try:
             newData.updateData(
                 processedImage,
-                carValues
+                carValues,
+                captureTime=captured
             )
         except Exception:
             self._saveScreenshot(rawImage, "fail")
             raise
-
-        self._saveScreenshot(rawImage, "ok")
 
         if newData.path is None:
             raise ValueError("No interpolated path was generated.")
@@ -217,9 +211,8 @@ class PhotoController:
         # DriveController can safely retain it while processing
         # its path on its own thread.
 
-        #print("JUST TESTINGQ:")
         self.driveController.updateTrajectory(newData)
-        #print("CAR VALUES: ", newData.carValues)
+        self._saveScreenshot(rawImage, "ok")
 
         with self.metricsLock:
             self.framesPublished += 1
@@ -228,6 +221,8 @@ class PhotoController:
     def _saveScreenshot(self, rawImage, tag):
         """Keep one screenshot per tag every 2 s, named by the log's clock."""
 
+        if not SAVE_SCREENSHOTS:
+            return
         now = time.perf_counter()
 
         if now - self.lastSaved.get(tag, 0.0) < 2.0:
@@ -301,9 +296,7 @@ class PhotoController:
                 # successfully generated trajectory.
                 #
                 # DriveController will continue following its
-                # currently active trajectory.
-
-                pass
+                # currently active trajectory until its capture deadline.
 
             finally:
 

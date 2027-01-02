@@ -1,12 +1,14 @@
-
 import socket
 import math
 
 from constants import (
     MAX_STEERING_ANGLE,
     MAX_LONG_ACCEL,
-    MAX_LONG_DECEL
+    MAX_LONG_DECEL,
+    STEERING_GAIN,
+    STEERING_SIGN
 )
+from create_velocity_profiles import PLAN_ACCEL, PLAN_DECEL
 
 
 class PIDController:
@@ -14,8 +16,8 @@ class PIDController:
     def __init__(
         self,
         speedKp=0.8,
-        steeringSign=-1.0,
-        steeringCommandGain=0.3,
+        steeringSign=STEERING_SIGN,
+        steeringCommandGain=STEERING_GAIN,
         speedErrorDeadband=0.05,
         accelerationDeadband=0.05,
         accelerationFilterTime=0.10,
@@ -45,6 +47,7 @@ class PIDController:
             raise ValueError("Acceleration and deceleration limits must be positive.")
 
         self.speedKp = speedKp
+        self.dragCompensation = 0.0
 
         self.speedErrorDeadband = speedErrorDeadband
         self.accelerationDeadband = accelerationDeadband
@@ -192,18 +195,25 @@ class PIDController:
         # 3. FEEDFORWARD + FEEDBACK
         # --------------------------------------------------
 
-        requestedAcceleration = (
-            feedforwardAcceleration
-            + feedbackAcceleration
-        )
+        # Slowly compensate for drag near cruise. Avoid integrating while
+        # accelerating from rest or slowing for a bend.
+        if speedError < -0.3 or targetVelocity < 1.0:
+            self.dragCompensation = 0.0
+        elif abs(speedError) < 1.0:
+            self.dragCompensation = self.clip(
+                self.dragCompensation + 0.35 * speedError * dt, 0.0, 1.0
+            )
 
-        # Limit the requested acceleration to the physical
-        # acceleration and deceleration limits.
-
+        # The profile is a speed ceiling. A falling ceiling should only
+        # request braking when the vehicle is near that ceiling.
+        if feedforwardAcceleration < 0:
+            feedforwardAcceleration *= self.clip(1.0 - speedError / 1.5, 0.0, 1.0)
+        elif feedforwardAcceleration > 0:
+            feedforwardAcceleration *= self.clip(speedError / 1.5, 0.0, 1.0)
         requestedAcceleration = self.clip(
-            requestedAcceleration,
-            -MAX_LONG_DECEL,
-            MAX_LONG_ACCEL
+            feedbackAcceleration + feedforwardAcceleration + self.dragCompensation,
+            -min(MAX_LONG_DECEL, PLAN_DECEL),
+            min(MAX_LONG_ACCEL, PLAN_ACCEL)
         )
 
         # --------------------------------------------------
@@ -271,6 +281,8 @@ class PIDController:
 
     def reset(self):
 
+        self.dragCompensation = 0.0
+
         self.filteredAcceleration = 0.0
         self.accelerationCommand = 0.0
 
@@ -295,12 +307,6 @@ class BeamNGCommandSender:
         steering = controls["steering"]
         throttle = controls["throttle"]
         brake = controls["brake"]
-
-        print(
-            "STEERING: ", steering,
-            "   THROTTLE: ", throttle,
-            "    BRAKE: ", brake
-        )
 
         # Keep every command within BeamNG's input ranges.
 

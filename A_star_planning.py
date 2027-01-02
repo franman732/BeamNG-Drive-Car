@@ -1,4 +1,3 @@
-
 import numpy as np
 import heapq
 import math
@@ -500,7 +499,8 @@ def _Hybrid_A_star_impl(
     end,
     penalty,
     start_heading,
-    timings
+    timings,
+    reference=None
 ):
 
     setupStart = time.perf_counter()
@@ -520,6 +520,15 @@ def _Hybrid_A_star_impl(
         raise ValueError("MAX_STEERING_ANGLE must be positive.")
 
     height, width = occupancy.shape
+
+    # Optional continuous lane guide in grid coordinates, x for each row.
+    # The additional motion primitive follows its tangent. The normal
+    # steering choices stay available if that primitive would collide.
+    if reference is not None:
+        reference = np.asarray(reference, dtype=float)
+        if reference.shape != (height,) or not np.isfinite(reference).all():
+            raise ValueError("Invalid lane reference.")
+        headings = -math.pi / 2 - np.arctan(np.gradient(reference))
 
     startX = float(start[0])
     startY = float(start[1])
@@ -672,10 +681,8 @@ def _Hybrid_A_star_impl(
 
     searchStart = time.perf_counter()
 
-    deadline = (
-        searchStart +
-        MAX_SEARCH_TIME_MS / 1000.0
-    )
+    budget_ms = MAX_SEARCH_TIME_MS if reference is None else 45.0
+    deadline = searchStart + budget_ms / 1000.0
 
     # Local references avoid repeated global lookups in the hot loop.
 
@@ -761,7 +768,26 @@ def _Hybrid_A_star_impl(
         # Expand steering primitives
         # ----------------------------------------------------------------------
 
-        for steeringAngle, curvature, steeringRatio in steeringData:
+        choices = steeringData
+        if reference is not None:
+            # Integrate to the next tangent, with a small correction for
+            # accumulated lateral error. Avoid snapping to half/full lock.
+            # Interpolate at the continuous pose so rounding to a row
+            # cannot introduce a spurious bend into a smooth arc.
+            row = max(0, min(int(y), height - 2))
+            ref_x = reference[row] + (y - row) * (reference[row+1] - reference[row])
+            ahead = y + _PRIMITIVE_LENGTH_PIXELS * math.sin(theta)
+            ahead = min(height - 1.0, max(0.0, ahead))
+            j = min(int(ahead), height - 2)
+            desired = headings[j] + (ahead - j) * (headings[j+1] - headings[j])
+            desired += math.atan((ref_x - x) * METERS_PER_PIXEL * 0.25)
+            k = normalizeAngle(desired - theta) / PRIMITIVE_LENGTH_M
+            steer = max(-MAX_STEERING_ANGLE,
+                        min(MAX_STEERING_ANGLE, -math.atan(WHEELBASE * k)))
+            guided = (steer, -math.tan(steer) / WHEELBASE, abs(steer) / MAX_STEERING_ANGLE)
+            choices = (guided,) + steeringData
+
+        for steeringAngle, curvature, steeringRatio in choices:
 
             motionAttempts += 1
 
@@ -778,8 +804,7 @@ def _Hybrid_A_star_impl(
 
             penaltyCost = 0.0
 
-            lastPenaltyX = startPixelX
-            lastPenaltyY = startPixelY
+            lastPenaltyX, lastPenaltyY = currentKey[:2]
 
             edgePoints = []
 
@@ -896,6 +921,15 @@ def _Hybrid_A_star_impl(
                 steeringCost
             )
 
+            if reference is not None:
+                # Score along the whole bend, not just distance to its end.
+                # The guided primitive costs least when it is traversable.
+                cross_track = abs(newX - reference[newKey[1]]) * METERS_PER_PIXEL
+                heading_error = abs(normalizeAngle(newTheta - desired))
+                tentativeG += _PRIMITIVE_LENGTH_PIXELS * (
+                    0.35 * cross_track + 2.0 * heading_error
+                )
+
             previousNodeID = bestNodeForKey.get(newKey)
 
             if previousNodeID is not None:
@@ -1006,7 +1040,8 @@ def _Hybrid_A_star_impl(
     # Out of time or options: fall back to the path that got closest to the goal.
     progress = startToGoalDistance - bestH
 
-    if goalNode is None and progress >= MIN_PARTIAL_PATH_M / METERS_PER_PIXEL:
+    minimum = MIN_PARTIAL_PATH_M if reference is None else 10.0
+    if goalNode is None and progress >= minimum / METERS_PER_PIXEL:
         goalNode = bestNode
 
     if goalNode is None:
@@ -1043,7 +1078,8 @@ def Hybrid_A_star(
     start,
     end,
     penalty,
-    start_heading=START_HEADING
+    start_heading=START_HEADING,
+    reference=None
 ):
 
     global LAST_HYBRID_ASTAR_TIMINGS
@@ -1063,7 +1099,8 @@ def Hybrid_A_star(
             end,
             penalty,
             start_heading,
-            timings
+            timings,
+            reference
         )
 
         return result
@@ -1122,7 +1159,8 @@ def A_star(
     start,
     end,
     penalty,
-    start_heading=START_HEADING
+    start_heading=START_HEADING,
+    reference=None
 ):
 
     return Hybrid_A_star(
@@ -1130,7 +1168,8 @@ def A_star(
         start,
         end,
         penalty,
-        start_heading
+        start_heading,
+        reference
     )
 
 
@@ -1138,7 +1177,8 @@ def create_path(
     occupancy,
     start,
     end,
-    penalty
+    penalty,
+    reference=None
 ):
 
     return Hybrid_A_star(
@@ -1146,5 +1186,6 @@ def create_path(
         start,
         end,
         penalty,
-        START_HEADING
+        START_HEADING,
+        reference
     )

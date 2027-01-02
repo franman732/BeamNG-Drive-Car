@@ -1,12 +1,12 @@
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 import socket
 import struct
 import threading
 import time
 import numpy as np
 
-from create_homo_matrix import Matrixes
-
+from constants import MAX_TELEMETRY_AGE
 
 def _readonly_copy(arr: np.ndarray) -> np.ndarray:
     out = arr.copy()
@@ -26,7 +26,7 @@ class carData:
     carPos: np.ndarray
     carRot: np.ndarray
     carVel: np.ndarray
-    #calculatedUp: np.ndarray | None
+    receivedAt: float = field(default_factory=time.perf_counter)
 
 class BeamNGData:
     def __init__(self, host: str = "127.0.0.1", port: int = 4444, auto_start: bool = True):
@@ -64,7 +64,7 @@ class BeamNGData:
         self._camera_snapshot: cameraData | None = None
         self._car_snapshot: carData | None = None
 
-        time.sleep(0.1)
+        self._history = deque(maxlen=256)
 
         if auto_start:
             self.start()
@@ -110,7 +110,6 @@ class BeamNGData:
         return G
 
     def start(self) -> None:
-        #print("BEAMNGDATA!")
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
@@ -118,7 +117,6 @@ class BeamNGData:
         self._thread.start()
 
     def stop(self) -> None:
-        #print("STOP BEAMNGDATA")
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
@@ -129,7 +127,6 @@ class BeamNGData:
             try:
                 packet, address = self.sock.recvfrom(1024)
 
-                #print("PACKET ACCEPTED!")
             except socket.timeout:
                 continue
             except OSError:
@@ -151,7 +148,6 @@ class BeamNGData:
     def _update_locked(self) -> None:
         if self.currentCarPacket is None:
             return
-        #print("CAR PACKET FOUND!")
         (
             carX, carY, carZ,
             velX, velY, velZ,
@@ -162,20 +158,21 @@ class BeamNGData:
             rollAcc, pitchAcc, yawAcc
         ) = self.currentCarPacket[1:]
 
+        if not np.isfinite(self.currentCarPacket[1:]).all():
+            return
         self.carPos = np.array([carX, carY, carZ], dtype=np.float64)
         self.carVel = np.array([velX, velY], dtype=np.float64)
         self.carRot = np.array([roll, pitch, yaw], dtype=np.float64)
         self.measuredUp = np.array([upX, upY, upZ], dtype=np.float64)
-        self.normMeasuredUp = self.measuredUp / np.linalg.norm(self.measuredUp)
-        #print("CAR JPACKET: ", self.carPos)
-
-        #self.formatData()
+        self.normMeasuredUp = self.measuredUp / max(1e-9, np.linalg.norm(self.measuredUp))
 
         self._car_snapshot = carData(
             carPos=_readonly_copy(self.carPos),
             carRot=_readonly_copy(self.carRot),
             carVel=_readonly_copy(self.carVel)
         )
+
+        self._history.append(self._car_snapshot)
 
     def formatData(self) -> None:
         if (self.currentCameraPacket is not None) and (self.currentCarPacket is not None):
@@ -199,9 +196,15 @@ def get_camera_data() -> cameraData | None:
         return beamng_data._camera_snapshot
 
 
-def get_car_data() -> carData | None:
-    #print("CAR DATA REQUESTED!")
-    #print("DATA: ", beamng_data._car_snapshot)
-    
+def get_car_data(at_time=None) -> carData | None:
+    """Newest fresh BNG1 sample, or the one nearest a screenshot's midpoint."""
     with beamng_data._lock:
-        return beamng_data._car_snapshot
+        latest = beamng_data._car_snapshot
+        if latest is None or time.perf_counter() - latest.receivedAt > MAX_TELEMETRY_AGE:
+            return None
+        if at_time is None:
+            return latest
+        sample = min(beamng_data._history, key=lambda item: abs(item.receivedAt - at_time))
+        if abs(sample.receivedAt - at_time) > MAX_TELEMETRY_AGE:
+            return None
+        return sample

@@ -1,359 +1,95 @@
+"""Clamped cubic spline through Hybrid A* waypoints in grid pixels."""
+
 import numpy as np
-from dataclasses import dataclass
-from typing import List, Tuple, Callable, Optional
-from constants import METERS_PER_PIXEL 
+from constants import METERS_PER_PIXEL
 
-STEP_SIZE = 0.07               # [m] Constant spatial distance between trajectory points
-MIN_WAYPOINT_DIST = 0.15 / METERS_PER_PIXEL      # [m] Minimum spacing when pruning raw A* grid points
+STEP_SIZE = 0.07                 # desired arc-length resolution, meters
+MIN_WAYPOINT_DIST = 1.2 / METERS_PER_PIXEL
 
 
-def build_two_point_spline(
-    p0: np.ndarray,
-    p1: np.ndarray,
-    d0: np.ndarray,
-    d1: np.ndarray,
-    num_samples: int = 200
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-
-    p0 = np.asarray(p0, dtype=float)
-    p1 = np.asarray(p1, dtype=float)
-    d0 = np.asarray(d0, dtype=float)
-    d1 = np.asarray(d1, dtype=float)
-
-    # Chord-length parameterization.
-    h = float(np.linalg.norm(p1 - p0))
-
-    if h < 1e-9:
-
-        t = np.zeros(1)
-
-        return (
-            t,
-            p0[None, :],
-            np.zeros((1, 2)),
-            np.zeros((1, 2))
-        )
-
-    # Normalize the tangent vectors.
-    # Since t ranges from 0 to h, their magnitudes
-    # should be 1 rather than h.
-
-    chordDirection = (p1 - p0) / h
-
-    norm0 = np.linalg.norm(d0)
-    norm1 = np.linalg.norm(d1)
-
-    v0 = (
-        d0 / norm0
-        if norm0 > 1e-9
-        else chordDirection
-    )
-
-    v1 = (
-        d1 / norm1
-        if norm1 > 1e-9
-        else chordDirection
-    )
-
-    # Cubic polynomial coefficients:
-    # S(t) = a + b*t + c*t^2 + d*t^3
-
-    a = p0
-    b = v0
-
-    c = (
-        3.0 * (p1 - p0) / (h ** 2)
-        - (2.0 * v0 + v1) / h
-    )
-
-    d = (
-        -2.0 * (p1 - p0) / (h ** 3)
-        + (v0 + v1) / (h ** 2)
-    )
-
-    # Sample the spline.
-    t = np.linspace(0.0, h, num_samples)
-
-    t_col = t[:, None]
-
-    pos = (
-        a
-        + b * t_col
-        + c * (t_col ** 2)
-        + d * (t_col ** 3)
-    )
-
-    vel = (
-        b
-        + 2.0 * c * t_col
-        + 3.0 * d * (t_col ** 2)
-    )
-
-    acc = (
-        2.0 * c
-        + 6.0 * d * t_col
-    )
-
-    return t, pos, vel, acc
+def _distances(points):
+    return np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
 
 
-def prune_astar_waypoints(waypoints):
-    pts = np.asarray(waypoints, dtype=float)
-
-    if len(pts) <= 2:
-        return pts
-
-    spaced = [pts[0]]
-
-    for i in range(1, len(pts) - 1):
-        if np.linalg.norm(pts[i] - spaced[-1]) >= MIN_WAYPOINT_DIST:
-            spaced.append(pts[i])
-
-    if np.linalg.norm(pts[-1] - spaced[-1]) > 1e-6:
-        spaced.append(pts[-1])
-
-    return np.asarray(spaced, dtype=float)
-
-def compute_segment_direction(p_start: np.ndarray, p_end: np.ndarray) -> np.ndarray:
-    """
-    Helper function that takes two points and computes the normalized tangent
-    direction vector pointing from `p_start` to `p_end`.
-    """
-    diff = np.asarray(p_end, dtype=float) - np.asarray(p_start, dtype=float)
-    length = np.linalg.norm(diff) + 1e-9
-    return diff / length
+def _sample(points, distances, samples):
+    return np.column_stack([np.interp(samples, distances, axis) for axis in points.T])
 
 
-def compute_waypoint_tangents(
-    waypoints: np.ndarray,
-    d_0: Tuple[float, float],
-    d_n: Tuple[float, float]
-) -> np.ndarray:
+def prune_astar_waypoints(waypoints, spacing=MIN_WAYPOINT_DIST):
+    # Evenly spaced knots avoid a tiny, high-curvature last segment.
+    points = np.asarray(waypoints, dtype=float)
+    if (points.ndim != 2 or points.shape[1] != 2 or len(points) < 2
+            or not np.isfinite(points).all()):
+        raise ValueError("Expected a finite 2D path.")
+    s = _distances(points)
+    if s[-1] < 1e-6:
+        raise ValueError("Path has zero length.")
+    count = max(2, int(np.ceil(s[-1] / spacing)) + 1)
+    return _sample(points, s, np.linspace(0, s[-1], count))
 
-    waypoints = np.asarray(
-        waypoints,
-        dtype=float
-    )
 
-    n = len(waypoints)
+def compute_segment_direction(start, end):
+    delta = np.asarray(end) - np.asarray(start)
+    return delta / max(1e-12, np.linalg.norm(delta))
 
-    if n < 2:
-        raise ValueError("At least two waypoints are required.")
-
-    tangents = np.zeros_like(
-        waypoints,
-        dtype=float
-    )
-
-    tangents[0] = np.asarray(d_0, dtype=float)
-    tangents[-1] = np.asarray(d_n, dtype=float)
-
-    for i in range(1, n - 1):
-
-        # Calculate actual displacement vectors.
-        # Unlike normalized directions, these retain
-        # the relative lengths of both segments.
-
-        incoming = (
-            waypoints[i] - waypoints[i - 1]
-        )
-
-        outgoing = (
-            waypoints[i + 1] - waypoints[i]
-        )
-
-        tangent = incoming + outgoing
-
-        magnitude = np.linalg.norm(tangent)
-
-        if magnitude < 1e-9:
-
-            # Handle an approximately 180-degree reversal.
-
-            tangent = outgoing
-            magnitude = np.linalg.norm(tangent)
-
-        if magnitude < 1e-9:
-
-            raise ValueError(
-                "Could not calculate waypoint tangent."
-            )
-
-        tangents[i] = tangent / magnitude
-
-    return tangents
 
 def collision_checker(pos, image):
-    points = np.asarray(pos, dtype=float)
-
-    singlePoint = points.ndim == 1
-
-    if singlePoint:
-        points = points.reshape(1, 2)
-
-    height, width = image.shape[:2]
-
-    x = np.rint(points[:, 0]).astype(int)
-    y = np.rint(points[:, 1]).astype(int)
-
-    outOfBounds = (
-        (x < 0) |
-        (x >= width) |
-        (y < 0) |
-        (y >= height)
-    )
-
-    collision = np.ones(len(points), dtype=bool)
-
-    valid = ~outOfBounds
-
-    collision[valid] = image[y[valid], x[valid]] != 0
-
-    if singlePoint:
-        return bool(collision[0])
-
-    return bool(np.any(collision))
-
-def subdivide_fn(p1: np.ndarray, p2: np.ndarray) -> np.ndarray:
-    """
-    Returns the exact midpoint between two waypoints p1 and p2 by averaging
-    their x and y coordinates.
-    """
-    p1 = np.asarray(p1, dtype=float)
-    p2 = np.asarray(p2, dtype=float)
-    return (p1 + p2) / 2
-
-# ==============================================================================
-# 4. COLLISION-AWARE SPLINE CHAINING (Hook for your future collision check)
-# ==============================================================================
-def build_collision_free_spline(
-    waypoints: np.ndarray,
-    d_0: Tuple[float, float], # start direction
-    d_n: Tuple[float, float], # end direction
-    image,
-    max_depth: int = 4
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Builds the full spline by chaining `build_two_point_spline` across segments.
-    If `collision_checker(segment_pos)` returns True, calls `subdivide_fn(p0, p1)`
-    to insert an intermediate A* waypoint and recursively rebuilds the two halves.
-    """
-    tangents = compute_waypoint_tangents(waypoints, d_0, d_n)
-
-    def _solve_segment(
-        p0: np.ndarray, p1: np.ndarray, t0: np.ndarray, t1: np.ndarray, depth: int
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        _, pos, vel, acc = build_two_point_spline(p0, p1, t0, t1, num_samples=250)
-
-        if depth < max_depth:
-            if collision_checker(pos, image):
-                # Default midpoint fallback if no A* local replanner is passed yet
-                p_mid = subdivide_fn(p0, p1) 
-                t_mid = (p1 - p0) / (np.linalg.norm(p1 - p0) + 1e-9)
-
-                pos1, vel1, acc1 = _solve_segment(p0, p_mid, t0, t_mid, depth + 1)
-                pos2, vel2, acc2 = _solve_segment(p_mid, p1, t_mid, t1, depth + 1)
-
-                # Concatenate without duplicating the shared midpoint
-                return (
-                    np.vstack([pos1[:-1], pos2]),
-                    np.vstack([vel1[:-1], vel2]),
-                    np.vstack([acc1[:-1], acc2]),
-                )
-        return pos, vel, acc
-
-    all_pos, all_vel, all_acc = [], [], []
-    for i in range(len(waypoints) - 1):
-        pos, vel, acc = _solve_segment(
-            waypoints[i], waypoints[i + 1], tangents[i], tangents[i + 1], depth=0
-        )
-        if i > 0:
-            # Skip duplicate boundary point between adjacent segments
-            pos, vel, acc = pos[1:], vel[1:], acc[1:]
-        all_pos.append(pos)
-        all_vel.append(vel)
-        all_acc.append(acc)
-
-    return np.vstack(all_pos), np.vstack(all_vel), np.vstack(all_acc)
+    x, y = np.rint(np.atleast_2d(pos)).astype(int).T
+    h, w = image.shape[:2]
+    if np.any((x < 0) | (x >= w) | (y < 0) | (y >= h)):
+        return True
+    return bool(np.any(image[y, x] != 0))
 
 
-# ==============================================================================
-# 5. ARC-LENGTH RESAMPLING (Constant 0.07m Steps)
-# ==============================================================================
+def _clamped_spline(knots, d_0, d_n):
+    # Solve for knot second derivatives. Sharing both first AND second
+    # derivatives prevents spurious speed limits at segment boundaries.
+    s = _distances(knots)
+    h = np.diff(s)
+    if np.any(h < 1e-8):
+        raise ValueError("Duplicate spline knot.")
+    slopes = np.diff(knots, axis=0) / h[:, None]
+    main = 2.0 * (np.r_[0, h] + np.r_[h, 0])
+    matrix = np.diag(main) + np.diag(h, 1) + np.diag(h, -1)
+    rhs = 6.0 * np.diff(np.vstack([d_0, slopes, d_n]), axis=0)
+    second = np.linalg.solve(matrix, rhs)
+
+    # Sample at <= 0.5 pixel for the collision check.
+    samples = np.linspace(0.0, s[-1], max(3, int(np.ceil(2*s[-1])) + 1))
+    i = np.searchsorted(s[1:], samples).clip(max=len(h)-1)
+    length = h[i, None]
+    b = (samples - s[i])[:, None] / length
+    a = 1 - b
+    m0, m1 = second[i], second[i+1]
+    pos = (a * knots[i] + b * knots[i+1] +
+           ((a**3 - a)*m0 + (b**3 - b)*m1) * length**2 / 6)
+    vel = slopes[i] + ((1 - 3*a*a)*m0 + (3*b*b - 1)*m1) * length / 6
+    acc = a*m0 + b*m1
+    return pos, vel, acc
+
+
 def resample_constant_arc_length(path):
-    pos = np.asarray(path[0], dtype=float)
+    s = _distances(path[0])
+    count = max(3, int(np.ceil(s[-1] * METERS_PER_PIXEL / STEP_SIZE)) + 1)
+    samples = np.linspace(0, s[-1], count)
+    # Keep the analytic derivatives with respect to spline parameter.
+    # Geometric curvature is independent of that parameter.
+    return tuple(_sample(part, s, samples) for part in path)
 
-    if len(pos) < 3:
-        raise ValueError("The interpolated path needs at least three points.")
-
-    diffs = np.diff(pos, axis=0)
-    segLengths = np.linalg.norm(diffs, axis=1)
-
-    cumulativeDistances = np.concatenate((
-        [0.0],
-        np.cumsum(segLengths)
-    ))
-
-    totalDistance = cumulativeDistances[-1]
-
-    if totalDistance <= 1e-6:
-        raise ValueError("Interpolated path has zero length.")
-
-    stepSizePixels = STEP_SIZE / METERS_PER_PIXEL
-
-    sTarget = np.arange(
-        0.0,
-        totalDistance,
-        stepSizePixels
-    )
-
-    if len(sTarget) == 0 or totalDistance - sTarget[-1] > 1e-6:
-        sTarget = np.append(sTarget, totalDistance)
-
-    posResampled = np.column_stack((
-        np.interp(sTarget, cumulativeDistances, pos[:, 0]),
-        np.interp(sTarget, cumulativeDistances, pos[:, 1])
-    ))
-
-    # Derivatives with respect to arc length in pixels.
-    velResampled = np.gradient(
-        posResampled,
-        sTarget,
-        axis=0,
-        edge_order=2
-    )
-
-    accResampled = np.gradient(
-        velResampled,
-        sTarget,
-        axis=0,
-        edge_order=2
-    )
-
-    return posResampled, velResampled, accResampled
 
 def interpolate(waypoints, occupancy):
-    waypoints = np.asarray(waypoints, dtype=float)
-
-    if len(waypoints) < 2:
-        raise ValueError("At least two waypoints are required.")
-
-    prunedAStar = prune_astar_waypoints(waypoints)
-
-    startingTangent = np.array([0.0, -1.0])
-
-    endingTangent = compute_segment_direction(
-        prunedAStar[-2],
-        prunedAStar[-1]
-    )
-
-    unstandardizedPath = build_collision_free_spline(
-        prunedAStar,
-        startingTangent,
-        endingTangent,
-        occupancy
-    )
-
-    finalPath = resample_constant_arc_length(unstandardizedPath)
-
-    return finalPath
+    raw = np.asarray(waypoints, dtype=float)
+    for factor in (1.0, 0.5, 0.25):
+        knots = prune_astar_waypoints(raw, MIN_WAYPOINT_DIST * factor)
+        # A three-point one-sided derivative avoids flattening the last arc.
+        if len(knots) > 2:
+            end = 3*knots[-1] - 4*knots[-2] + knots[-3]
+            end /= max(np.linalg.norm(end), 1e-12)
+        else:
+            end = compute_segment_direction(*knots)
+        dense = _clamped_spline(knots, (0.0, -1.0), end)
+        if not collision_checker(dense[0], occupancy):
+            path = resample_constant_arc_length(dense)
+            if not collision_checker(path[0], occupancy):
+                return path
+    raise ValueError("Spline leaves the lane corridor.")

@@ -10,8 +10,10 @@ from constants import (
     MAX_VELOCITY,
     START_POINT,
     MAX_LONG_DECEL,
-    MAX_LONG_ACCEL
-    )
+    MAX_LONG_ACCEL,
+    MAX_PATH_AGE,
+    LOG_DRIVE
+)
 from pid_controller import PIDController, BeamNGCommandSender
 
 import numpy as np
@@ -24,14 +26,14 @@ import time
 # DRIVE CONTROLLER CONFIGURATION
 # --------------------------------------------------
 
-LOOKAHEAD_DIST = 1.2
-LOOKAHEAD_GAIN = 0.35
+LOOKAHEAD_DIST = 5.0
+LOOKAHEAD_GAIN = 0.50
 
-MIN_LOOKAHEAD = 1.5
-MAX_LOOKAHEAD = 6.0
+MIN_LOOKAHEAD = 6.0
+MAX_LOOKAHEAD = 15.0
 
-MIN_REMAINING_PATH = 2.0     # [m] below this, stop steering at the path end
-MAX_PATH_AGE = 1.0           # [s] older than this, the path is stale
+MIN_REMAINING_PATH = 4.0     # [m] below this, stop steering at the path end
+STEER_FILTER_TIME = 0.055    # [s] attenuate small frame-to-frame changes
 MAX_STEER_LAT_ACCEL = 4.0    # [m/s^2] limits steering at speed
 MAX_STEER_RATE = 1.0         # [steering input per second]
 
@@ -87,14 +89,14 @@ class DriveController:
 
         # Path age, steering limiter and debug log
         self.pathTime = 0.0
+        self.laneOffset = self.laneWidth = self.fitError = float("nan")
         self.lastSteering = 0.0
         self.logFile = None
+        self.logEnabled = LOG_DRIVE
 
         # PID controller and BeamNG communication
         self.pidController = PIDController(
-            speedKp=0.5,
-            steeringSign=-1.0,
-            steeringCommandGain=0.3,
+            speedKp=1.1,
             speedErrorDeadband=0.05,
             accelerationDeadband=0.05,
             accelerationFilterTime=0.10,
@@ -153,7 +155,6 @@ class DriveController:
         return (angle + np.pi) % (2.0 * np.pi) - np.pi
 
     def start(self):
-        print("DRIVECONTROLLER!")
         """Start the persistent drive controller thread."""
 
         if self.thread is not None and self.thread.is_alive():
@@ -184,6 +185,9 @@ class DriveController:
         self.thread = None
 
         self._setSafeOutputs()
+        if self.logFile is not None:
+            self.logFile.close()
+            self.logFile = None
 
     @staticmethod
     def calculateLookaheadDistance(currentVelocity):
@@ -424,12 +428,12 @@ class DriveController:
         # 2. FEEDFORWARD ACCELERATION
         # --------------------------------------------------
 
-        # Calculate the desired acceleration between the
-        # current path sample and the next path sample.
+        # A ~2 m baseline keeps the feedforward term from reacting to one
+        # noisy derivative sample. The profile is already braking-limited.
+        nextIndex = min(len(velocityProfile) - 1, int(np.searchsorted(
+            cumulativeDistances, cumulativeDistances[closestIndex] + 2.0)))
 
-        nextIndex = closestIndex + 1
-
-        if nextIndex >= len(velocityProfile):
+        if nextIndex <= closestIndex:
 
             feedforwardAcceleration = 0.0
 
@@ -683,17 +687,6 @@ class DriveController:
 
         curvature = curvature / METERS_PER_PIXEL
 
-        maxCurvature = np.tan(MAX_STEERING_ANGLE) / WHEELBASE
-        print("MAX ALLOWED CURVATURE:", maxCurvature)
-
-        print("FIRST 20 PATH CURVATURES:")
-        print(np.round(curvature[:20], 3))
-
-        print(
-            "MAX INITIAL PATH CURVATURE:",
-            np.max(np.abs(curvature[:20]))
-        )
-
         # --------------------------------------------------
         # 3. CALCULATE CAPTURE-TIME LONGITUDINAL VELOCITY
         # --------------------------------------------------
@@ -723,19 +716,12 @@ class DriveController:
         # 4. BUILD THE VELOCITY PROFILE
         # --------------------------------------------------
 
-        # The endpoint is the end of the current planning
-        # horizon, not necessarily a location where the car
-        # should stop.
-
-        #print("FINAL PATH: ", finalPath, "      curavture:", curvature, "    startSpeed: ", startSpeed)
-
+        # A moving planning window is neither a stop line nor a new launch.
+        # Compute the speed ceiling independently of measured speed. The
+        # controller limits actual acceleration from the current speed.
         velocityProfile = build_linear_velocity_profile(
-            finalPath,
-            curvature,
-            startSpeed,
-            MAX_VELOCITY
+            finalPath, curvature, startSpeed=MAX_VELOCITY, endSpeed=MAX_VELOCITY
         )
-        print("VELOCITY PROFIEL: ", velocityProfile)
 
         velocityProfile = np.asarray(
             velocityProfile,
@@ -801,6 +787,12 @@ class DriveController:
         # 7. COMMIT THE NEW TRAJECTORY
         # --------------------------------------------------
 
+        captured = getattr(newData, "captureTime", None)
+        if captured is None:
+            captured = time.perf_counter()
+        if not np.isfinite(captured) or time.perf_counter() - captured > MAX_PATH_AGE:
+            raise ValueError("Frame expired during processing.")
+
         # Only install this path if it is still the newest
         # trajectory. This prevents an older path from
         # replacing a newer one after processing.
@@ -821,7 +813,15 @@ class DriveController:
             self.referenceYaw = referenceYaw
 
             self.carSpeed = startSpeed
-            self.pathTime = time.perf_counter()
+            self.pathTime = float(captured)
+            lane = getattr(newData, "lane", None)
+            if lane is not None:
+                # Positive offset means the lane center is to the right.
+                self.laneOffset = (lane.center[START_POINT[1]] - START_POINT[0]) * METERS_PER_PIXEL
+                self.laneWidth = lane.width_m
+                self.fitError = lane.fit_error_m
+            else:
+                self.laneOffset = self.laneWidth = self.fitError = float("nan")
 
             # Reset tracking for the new path.
             self.trajectoryProgress = 0
@@ -911,201 +911,102 @@ class DriveController:
         )
 
         # --------------------------------------------------
-        # 4. FIND CLOSEST POINT ON THE PATH
-        # --------------------------------------------------
-
-        closestIndex, closestPoint, closestDistance = (
-            self.find_closest_point(
-                self.pathPositions,
-                self.carOccPos,
-                self.trajectoryProgress,
-                # A new path arrives late, so the car may already be well along
-                # it: search all of it the first time, then only just ahead.
-                searchAhead=(
-                    len(self.pathPositions)
-                    if self.trajectoryProgress == 0 else 30
-                )
-            )
+        # 4. Locate the car on this short forward-only path, even after a
+        # delayed update. Interpolate the lookahead between samples.
+        age = time.perf_counter() - self.pathTime
+        i, _, _ = self.find_closest_point(
+            self.pathPositions, self.carOccPos, self.trajectoryProgress,
+            searchAhead=len(self.pathPositions)
         )
+        self.trajectoryProgress = i
+        distances = self.cumulativeDistances
+        remaining = distances[-1] - distances[i]
+        lookahead = self.calculateLookaheadDistance(currentVelocity)
+        status = "tracking"
+        if age > MAX_PATH_AGE:
+            status = "stale_frame"
+        elif remaining < max(MIN_REMAINING_PATH, 0.60 * lookahead):
+            status = "short_path"
 
-        self.trajectoryProgress = closestIndex
+        target = np.zeros(2)
+        if status == "tracking":
+            s = min(distances[i] + lookahead, distances[-1])
+            point = np.array([np.interp(s, distances, coord) for coord in self.pathPositions.T])
+            target = METERS_PER_PIXEL * self.gridPointToVehicleCoordinates(
+                point, self.carOccPos, self.carOccAngle)
+            if target[0] < 0.5 * lookahead:
+                status = "target_too_close"
 
-        # --------------------------------------------------
-        # 5. FIND LOOKAHEAD TARGET
-        # --------------------------------------------------
+        if status == "tracking":
+            steering, curvature = self.calculatePurePursuit(target)
+            velocity, acceleration = self.getVelocityTargets(
+                self.forwardVelProfile, distances, i)
+            controls = self.pidController.update(
+                steering, velocity, currentVelocity, dt,
+                feedforwardAcceleration=acceleration)
+            if velocity < MAX_VELOCITY - 0.01:
+                status = "profile"
+        else:
+            # No extrapolation from a stale plan. Stop accelerating and
+            # unwind smoothly instead of holding the last turn indefinitely.
+            self.pidController.reset()
+            steering = curvature = velocity = 0.0
+            controls = {"steering": 0.0, "throttle": 0.0, "brake": 0.35}
 
-        lookaheadDistance = self.calculateLookaheadDistance(
-            currentVelocity
-        )
-
-        targetDistance = (
-            self.cumulativeDistances[closestIndex]
-            + lookaheadDistance
-        )
-
-        targetIndex = int(np.searchsorted(
-            self.cumulativeDistances,
-            targetDistance,
-            side="left"
-        ))
-
-        targetIndex = min(
-            targetIndex,
-            len(self.pathPositions) - 1
-        )
-
-        targetPoint = self.pathPositions[targetIndex]
-
-        # Past the end, carry on straight, so the target never bunches up
-        # under the car and blows up the steering angle.
-        overshoot = targetDistance - self.cumulativeDistances[-1]
-
-        if overshoot > 0.0:
-            direction = self.pathPositions[-1] - self.pathPositions[-8:][0]
-            direction = direction / max(np.linalg.norm(direction), 1e-9)
-            targetPoint = targetPoint + direction * overshoot / METERS_PER_PIXEL
-
-        remaining = (
-            self.cumulativeDistances[-1]
-            - self.cumulativeDistances[closestIndex]
-        )
-        pathAge = time.perf_counter() - self.pathTime
-
-        # --------------------------------------------------
-        # 6. PURE PURSUIT STEERING
-        # --------------------------------------------------
-
-        targetLocalPixels = self.gridPointToVehicleCoordinates(
-            targetPoint,
-            self.carOccPos,
-            self.carOccAngle
-        )
-
-        # Pure Pursuit requires meters, not pixels.
-
-        targetLocalMeters = (
-            targetLocalPixels * METERS_PER_PIXEL
-        )
-
-        #print(np.round(self.pathPositions[:25], 3))
-
-        targetSteering, currentCurvature = (
-            self.calculatePurePursuit(
-                targetLocalMeters
-            )
-        )
-
-        
-        # --------------------------------------------------
-        # 7. VELOCITY TARGET + FEEDFORWARD ACCELERATION
-        # --------------------------------------------------
-
-        targetVelocity, feedforwardAcceleration = (
-            self.getVelocityTargets(
-                self.forwardVelProfile,
-                self.cumulativeDistances,
-                closestIndex
-            )
-        )
-
-        # --------------------------------------------------
-        # 8. FEEDFORWARD + FEEDBACK CONTROLLER
-        # --------------------------------------------------
-
-        controls = self.pidController.update(
-            targetSteering,
-            targetVelocity,
-            currentVelocity,
-            dt,
-            feedforwardAcceleration=feedforwardAcceleration
-        )
-
-        # Nothing trustworthy left to follow: hold the wheel and brake gently.
-        # Never aim at the last point, which is beside or behind the car.
-        if remaining < MIN_REMAINING_PATH or pathAge > MAX_PATH_AGE:
-            controls = {
-                "steering": self.lastSteering,
-                "throttle": 0.0,
-                "brake": 0.3
-            }
-
-        controls["steering"] = self._limitSteering(
-            controls["steering"], currentVelocity, dt
-        )
-
-        self._log(
-            currentCarPos, currentCarYaw, currentVelocity, pathAge,
-            closestIndex, remaining, targetLocalMeters, controls
-        )
-
-        with self.outputLock:
-            self.targetSteering = float(targetSteering)
-            self.targetVelocity = float(targetVelocity)
-            self.currentVelocity = float(currentVelocity)
-            self.currentCurvature = float(currentCurvature)
-
-        """print(
-            f"PATH INDEX: {closestIndex} | "
-            f"CURRENT VELOCITY: {currentVelocity:.3f} | "
-            f"TARGET VELOCITY: {targetVelocity:.3f} | "
-            f"ERROR: {targetVelocity - currentVelocity:.3f} | "
-            f"FEEDFORWARD: {feedforwardAcceleration:.3f} | "
-            f"ACCEL COMMAND: {self.pidController.accelerationCommand:.3f} | "
-            f"THROTTLE: {controls['throttle']:.3f} | "
-            f"BRAKE: {controls['brake']:.3f}"
-        )"""
-
-        # Send commands directly to BeamNG.
-
+        controls["steering"] = self._limitSteering(controls["steering"], currentVelocity, dt)
         self.commandSender.send(controls)
+        with self.outputLock:
+            self.targetSteering = float(steering)
+            self.targetVelocity = float(velocity)
+            self.currentVelocity = float(currentVelocity)
+            self.currentCurvature = float(curvature)
+        self._log(currentCarPos, currentCarYaw, currentVelocity, age, i, remaining,
+                  target, controls, velocity, status, dt)
 
     def _limitSteering(self, steering, speed, dt):
-        """Cap steering by speed, then cap how fast it can change."""
-
-        speed = max(abs(speed), 1.0)
-        limit = (
-            np.arctan(WHEELBASE * MAX_STEER_LAT_ACCEL / speed ** 2)
-            / MAX_STEERING_ANGLE
-        )
-        steering = np.clip(steering, -limit, limit)
-
+        # Convert a lateral-acceleration bound to normalized steering.
+        limit = min(1.0, np.arctan(WHEELBASE * MAX_STEER_LAT_ACCEL /
+                                  max(speed**2, 1.0)) / MAX_STEERING_ANGLE)
+        requested = np.clip(steering, -limit, limit)
+        change = (requested - self.lastSteering) * dt / (STEER_FILTER_TIME + dt)
         maxChange = MAX_STEER_RATE * dt
-        steering = np.clip(
-            steering,
-            self.lastSteering - maxChange,
-            self.lastSteering + maxChange
-        )
-
-        self.lastSteering = float(steering)
+        self.lastSteering = float(np.clip(
+            self.lastSteering + np.clip(change, -maxChange, maxChange), -limit, limit))
         return self.lastSteering
 
-    def _log(self, position, yaw, speed, pathAge, index, remaining,
-             target, controls):
-
-        if self.logFile is None:
-            os.makedirs("debug", exist_ok=True)
-            self.logFile = open("debug/drive_log.csv", "w", buffering=1)
+    def _log(self, position, yaw, speed, pathAge, index, remaining, target,
+             controls, profile_speed, status, dt):
+        if not self.logEnabled:
+            return
+        try:
+            if self.logFile is None:
+                os.makedirs("debug", exist_ok=True)
+                self.logFile = open("debug/drive_log.csv", "w", buffering=1)
+                self.logFile.write(
+                    "t,x,y,yaw,speed,path_age,index,remaining_m,"
+                    "target_fwd,target_left,steering,throttle,brake,"
+                    "speed_kmh,target_kmh,status,curvature_per_m,dt_s,"
+                    "lane_center_right_m,lane_width_m,fit_error_m\n")
             self.logFile.write(
-                "t,x,y,yaw,speed,path_age,index,remaining_m,"
-                "target_fwd,target_left,steering,throttle,brake\n"
-            )
-
-        self.logFile.write(
-            f"{time.perf_counter():.3f},{position[0]:.3f},{position[1]:.3f},"
-            f"{yaw:.4f},{speed:.2f},{pathAge:.3f},{index},{remaining:.2f},"
-            f"{target[0]:.2f},{target[1]:.2f},{controls['steering']:.4f},"
-            f"{controls['throttle']:.2f},{controls['brake']:.2f}\n"
-        )
+                f"{time.perf_counter():.3f},{position[0]:.3f},{position[1]:.3f},"
+                f"{yaw:.4f},{speed:.2f},{pathAge:.3f},{index},{remaining:.2f},"
+                f"{target[0]:.2f},{target[1]:.2f},{controls['steering']:.5f},"
+                f"{controls['throttle']:.3f},{controls['brake']:.3f},"
+                f"{speed*3.6:.2f},{profile_speed*3.6:.2f},{status},"
+                f"{self.curvature[index]:.6f},{dt:.5f},"
+                f"{self.laneOffset:.3f},{self.laneWidth:.3f},{self.fitError:.3f}\n")
+        except OSError as error:
+            print("Drive logging disabled:", error)
+            self.logEnabled = False
 
     def _setSafeOutputs(self):
-
+        self.lastSteering = 0.0
+        self.pidController.reset()
         with self.outputLock:
-
             self.targetSteering = 0.0
             self.targetVelocity = 0.0
             self.currentVelocity = 0.0
             self.currentCurvature = 0.0
-
         self.commandSender.sendSafeStop()
 
     def getControllerOutput(self):
@@ -1148,152 +1049,51 @@ class DriveController:
 
         self.activeVersion = newVersion
 
-        self._setSafeOutputs()
-
-    # --------------------------------------------------
-    # MAIN CONTROLLER LOOP
-    # --------------------------------------------------
-
     def _controllerLoop(self):
-
-        """Persistent controller thread running at the configured rate."""
-
+        """Time every control tick independently of vision updates."""
         nextUpdate = time.perf_counter()
-        lastControlTime = time.perf_counter()
+        lastControlTime = nextUpdate - self.updateInterval
         lastAttemptedVersion = -1
-
-        # Tracks whether the controller has already sent a safe-stop command.
-        # This prevents repeatedly sending identical stop commands every frame.
-        safeStopActive = False
-
-        while self.running and not self.stopEvent.is_set():
-
-            # Schedule the next update.
-            nextUpdate += self.updateInterval
-
-            # --------------------------------------------------
-            # 1. CHECK FOR NEW TRAJECTORY DATA
-            # --------------------------------------------------
-
-            newData, newVersion = self._getLatestTrajectory()
-
-            if (
-                newVersion != self.activeVersion
-                and newVersion != lastAttemptedVersion
-            ):
-
-                lastAttemptedVersion = newVersion
-
-                if newData is None:
-
-                    # No replacement trajectory exists.
-                    # Clear the active trajectory and stop safely.
-
-                    self._clearActiveTrajectory(newVersion)
-                    safeStopActive = True
-
-                else:
-
-                    try:
-
-                        # Build and install the new trajectory without
-                        # discarding the currently active trajectory first.
-
-                        self._buildTrajectory(
-                            newData,
-                            newVersion
-                        )
-
-                    except Exception as error:
-
-                        print(
-                            "DriveController trajectory error:",
-                            error
-                        )
-
-                        # Keep the previous valid trajectory.
-                        # Do not issue an emergency stop just because
-                        # a replacement trajectory failed to build.
-
-                    lastControlTime = time.perf_counter()
-
-            # --------------------------------------------------
-            # 2. UPDATE DRIVE CONTROLLER
-            # --------------------------------------------------
-
-            if self.pathPositions is not None:
-
-                try:
-
-                    currentCarData = get_car_data()
-
-                    if currentCarData is not None:
-
-                        currentTime = time.perf_counter()
-                        dt = currentTime - lastControlTime
-                        lastControlTime = currentTime
-
-                        dt = max(dt, 1e-4)
-                        dt = min(dt, 0.1)
-
-                        self._calculateControllerOutput(
-                            currentCarData,
-                            dt
-                        )
-
-                        # A valid driving command was sent.
-                        safeStopActive = False
-
+        lastError = None
+        try:
+            while self.running and not self.stopEvent.is_set():
+                nextUpdate += self.updateInterval
+                newData, version = self._getLatestTrajectory()
+                if version != lastAttemptedVersion:
+                    lastAttemptedVersion = version
+                    if newData is None:
+                        self._clearActiveTrajectory(version)
                     else:
+                        try:
+                            self._buildTrajectory(newData, version)
+                        except Exception as error:
+                            # A missed frame can use the previous path only
+                            # until its original capture deadline.
+                            if str(error) != lastError:
+                                print("DriveController trajectory error:", error)
+                                lastError = str(error)
 
-                        # Send a safe-stop command only when entering
-                        # the safe-stop state.
-
-                        if not safeStopActive:
-                            self._setSafeOutputs()
-                            safeStopActive = True
-
-                except Exception as error:
-
-                    print(
-                        "DriveController update error:",
-                        error
-                    )
-
-                    # Send a safe-stop command only once until
-                    # normal controller operation resumes.
-
-                    if not safeStopActive:
+                now = time.perf_counter()
+                dt = min(0.1, max(1e-4, now - lastControlTime))
+                lastControlTime = now
+                current = get_car_data()
+                try:
+                    if self.pathPositions is None or current is None:
                         self._setSafeOutputs()
-                        safeStopActive = True
-
-            else:
-
-                # No active trajectory.
-                # Avoid sending the same stop command every iteration.
-
-                if not safeStopActive:
+                    else:
+                        self._calculateControllerOutput(current, dt)
+                        lastError = None
+                except Exception as error:
+                    if str(error) != lastError:
+                        print("DriveController update error:", error)
+                        lastError = str(error)
                     self._setSafeOutputs()
-                    safeStopActive = True
 
-            # --------------------------------------------------
-            # 3. CONTROL LOOP TIMING
-            # --------------------------------------------------
-
-            remaining = (
-                nextUpdate - time.perf_counter()
-            )
-
-            if remaining > 0:
-
-                self.stopEvent.wait(remaining)
-
-            else:
-
-                # Processing took longer than the update interval.
-                # Reset the deadline instead of executing catch-up frames.
-
-                nextUpdate = time.perf_counter()
-
-        self.running = False
-        self._setSafeOutputs()
+                remaining = nextUpdate - time.perf_counter()
+                if remaining > 0:
+                    self.stopEvent.wait(remaining)
+                else:
+                    nextUpdate = time.perf_counter()
+        finally:
+            self.running = False
+            self._setSafeOutputs()
